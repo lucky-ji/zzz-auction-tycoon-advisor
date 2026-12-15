@@ -1,0 +1,37 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check PowerShell and solver sources
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = Get-ChildItem -Path ., app -Filter '*.ps1' -File
+          foreach ($script in $scripts) {
+              $tokens = $null
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$errors)
+              if ($errors) { throw ($errors | Out-String) }
+          }
+          Add-Type -Path @('app\DiscretePrice.cs', 'app\BoardPacking.cs', 'app\ScenarioSearch.cs')
+      - name: Build portable executable
+        shell: powershell
+        run: .\Build-Portable.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: auction-tycoon-advisor-windows
+          path: dist/AuctionTycoonAdvisor.exe
+          if-no-files-found: error

@@ -1,0 +1,11 @@
+/dist/
+/out/
+/bin/
+/obj/
+*.exe
+*.zip
+*.log
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
