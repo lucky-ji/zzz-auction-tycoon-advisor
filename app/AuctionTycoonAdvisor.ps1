@@ -524,16 +524,24 @@ if ($developerGitHub) {
     $aboutLayout.Controls.Add($credit,0,0)
 }
 
-$manualHeading=New-DisplayLabel '使用说明' $strong $accent
+$manualHeading=New-DisplayLabel '使用说明与许可证' $strong $accent
 $manualHeading.AutoSize=$true; $manualHeading.Margin=[Windows.Forms.Padding]::new(0,9,0,6)
 $aboutLayout.Controls.Add($manualHeading,0,1)
 $manualReader=New-DisplayText
-$manualReader.AccessibleName='使用说明'; $manualReader.WordWrap=$true
+$manualReader.AccessibleName='使用说明与许可证'; $manualReader.WordWrap=$true
 $manualReader.BackColor=$stripe
 $manualPath=Join-Path $PSScriptRoot '使用说明.txt'
-$manualReader.Text=if (Test-Path -LiteralPath $manualPath -PathType Leaf) {
+$manualText=if (Test-Path -LiteralPath $manualPath -PathType Leaf) {
     [IO.File]::ReadAllText($manualPath,[Text.Encoding]::UTF8)
 } else { '找不到内置使用说明。请重新获取程序。' }
+$notices=foreach ($notice in 'LICENSE','THIRD_PARTY_NOTICES.md') {
+    $path=Join-Path $PSScriptRoot $notice
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        $path=Join-Path (Split-Path -Parent $PSScriptRoot) $notice
+    }
+    if (Test-Path -LiteralPath $path -PathType Leaf) { [IO.File]::ReadAllText($path,[Text.Encoding]::UTF8).TrimEnd() }
+}
+$manualReader.Text=(@($manualText.TrimEnd()) + @($notices)) -join ([Environment]::NewLine + [Environment]::NewLine)
 $aboutLayout.Controls.Add($manualReader,0,2)
 
 $phases=@{

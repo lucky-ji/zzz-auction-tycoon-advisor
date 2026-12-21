@@ -26,6 +26,7 @@ $payloadFiles = @(
     'ScenarioSearch.cs'
     '使用说明.txt'
 )
+$noticeFiles = @('LICENSE', 'THIRD_PARTY_NOTICES.md')
 
 if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.IO.Compression }
 $compiler = @(
@@ -52,8 +53,9 @@ try {
     try {
         $archive = [IO.Compression.ZipArchive]::new($zipStream,[IO.Compression.ZipArchiveMode]::Create,$true)
         try {
-            foreach ($file in $payloadFiles) {
-                $source = Join-Path $appDirectory $file
+            foreach ($file in ($payloadFiles + $noticeFiles)) {
+                $directory = if ($file -in $noticeFiles) { $PSScriptRoot } else { $appDirectory }
+                $source = Join-Path $directory $file
                 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "缺少打包文件 $file" }
                 $entry = $archive.CreateEntry($file,[IO.Compression.CompressionLevel]::Optimal)
                 $entry.LastWriteTime = [DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)

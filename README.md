@@ -4,7 +4,7 @@
 
 为《绝区零》Windows 客户端的「拍卖大亨」提供整窗识别、盲盒估值和竞拍决策参考。程序从可见游戏画面读取信息，由玩家在游戏中操作。
 
-[下载与发布](https://github.com/lucky-ji/zzz-auction-tycoon-advisor/releases) · [使用指南](docs/使用指南.md) · [构建指南](docs/BUILDING.md) · [项目架构](docs/ARCHITECTURE.md) · [更新日志](docs/CHANGELOG.md)
+[下载与发布](https://github.com/lucky-ji/zzz-auction-tycoon-advisor/releases) · [使用指南](docs/使用指南.md) · [构建指南](docs/BUILDING.md) · [项目架构](docs/ARCHITECTURE.md) · [更新日志](docs/CHANGELOG.md) · [MIT 许可证](LICENSE)
 
 ## 快速开始
 
@@ -37,5 +37,9 @@ Build-Portable.ps1       从源码构建单文件 EXE
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Portable.ps1
 ```
+
+## 许可证
+
+项目原创代码、文档和图标采用 **MIT 许可证**。第三方资料以其权利人的授权为准。单文件版可在「关于」页查看随附的许可和第三方资料说明。[许可证全文](LICENSE) · [第三方资料说明](THIRD_PARTY_NOTICES.md)
 
 开发者 [lucky-ji](https://github.com/lucky-ji)
