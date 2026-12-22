@@ -57,7 +57,8 @@ function Get-AuctionSessionFactId {
 
 function Get-AuctionFactPrecision {
     param($Fact,$Amount)
-    if ($Fact.Metric -in 'ItemMean','TileMean' -or $Amount.Abbreviated) { return $Amount.Unit }
+    if ($Fact.Metric -in 'ItemMean','TileMean') { return Get-AuctionMeanTolerance $Amount }
+    if ($Amount.Abbreviated) { return $Amount.Unit }
     return [decimal]0
 }
 
@@ -80,10 +81,13 @@ function Add-AuctionSessionEvidence {
         $fact = $entry.Fact
         $prior = $s.Facts[$id]
         if ($prior) {
+            $priority = @{ Card=1; Table=2; Record=3 }
+            $oldRank = [int]$priority[[string]$prior.Source]
+            $newRank = [int]$priority[[string]$fact.Source]
             if ($fact.Metric -eq 'HighestQuality') {
                 if ($prior.Raw -ne $fact.Raw) {
                     if ($prior.Source -eq $fact.Source) { $s.Warnings[$id]='最高品质的 OCR 读数不一致，暂缓采用'; continue }
-                    if ($prior.Source -eq 'Record') { continue }
+                    if ($oldRank -gt $newRank) { continue }
                 }
             } else {
                 $old = ConvertFrom-AuctionAmount $prior.Raw
@@ -92,14 +96,15 @@ function Add-AuctionSessionEvidence {
                 $olderError = Get-AuctionFactPrecision $prior $old
                 $newError = Get-AuctionFactPrecision $fact $new
                 if ([math]::Abs($old.Value-$new.Value) -gt ($olderError+$newError)) {
-                    if ($prior.Source -eq 'Record' -and $fact.Source -eq 'Table') { continue }
-                    if ($prior.Source -ne 'Table' -or $fact.Source -ne 'Record') {
+                    if ($oldRank -gt $newRank) { continue }
+                    if ($oldRank -eq $newRank) {
                         $s.Warnings[$id] = "$($fact.Key) $($fact.Metric) 的 OCR 读数不一致，暂缓采用"
                         continue
                     }
                 }
                 $s.Warnings.Remove($id)
-                if ([math]::Abs($old.Value-$new.Value) -le ($olderError+$newError) -and $olderError -lt $newError) { continue }
+                if ([math]::Abs($old.Value-$new.Value) -le ($olderError+$newError) -and
+                    ($olderError -lt $newError -or ($olderError -eq $newError -and $oldRank -gt $newRank))) { continue }
             }
         }
         $s.Warnings.Remove($id)
@@ -109,6 +114,13 @@ function Add-AuctionSessionEvidence {
     $boardNow = @{}
     foreach ($item in @($Frame.BoardItems | Where-Object { $_.Id })) {
         $id = $item.Id
+        if ($item.Kind -in '有','空') {
+            $boardNow[$id]=$item.Kind
+            if ($s.LastBoard[$id] -eq $item.Kind -and (-not $s.Board[$id] -or $s.Board[$id].Kind -in '有','空')) {
+                $s.Board[$id]=$item
+            }
+            continue
+        }
         $dashed = $item.IsAnchor -or $item.Confidence -eq 'dashed'
         $width = if (-not $dashed -and $item.Width -gt 0 -and $item.Height -gt 0) { $item.Width } else { 0 }
         $height = if ($width -gt 0) { $item.Height } else { 0 }
@@ -228,8 +240,8 @@ function Get-AuctionSessionAnalysis {
     $s = $script:auctionSession
     $facts = @($s.Facts.GetEnumerator() | Where-Object { -not $s.Warnings.ContainsKey($_.Key) } | Sort-Object Key | ForEach-Object Value)
     $board = @($s.Board.Values | Sort-Object Row,Column)
-    $keyFacts = ($facts | ForEach-Object { "$(Get-AuctionSessionFactId $_)=$($_.Raw)" }) -join ';'
-    $keyBoard = ($board | ForEach-Object { @($_.Id,$_.Quality,$_.Category,$_.Width,$_.Height) -join '/' }) -join ';'
+    $keyFacts = ($facts | ForEach-Object { "$(Get-AuctionSessionFactId $_)=$($_.Raw)/$($_.Source)" }) -join ';'
+    $keyBoard = ($board | ForEach-Object { @($_.Id,$_.Kind,$_.Quality,$_.Category,$_.Width,$_.Height) -join '/' }) -join ';'
     $fields = $s.StaticFields + $s.ReferenceFields
     $keyFields = ($fields.GetEnumerator() | Sort-Object Key | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ';'
     $floor = $s.ReferenceFloor
@@ -242,11 +254,25 @@ function Get-AuctionSessionAnalysis {
     $notes = @($s.Warnings.Values)
     if ($board.Count -gt 0 -and @($fusion.Warnings | Where-Object { $_ }).Count -gt 0) {
         $geometryNotes = @($fusion.Warnings)
-        $factsOnly = Get-AuctionFusedEvidence @evidence -BoardItems @()
-        if (@($factsOnly.Warnings | Where-Object { $_ }).Count -eq 0) {
-            $fusion = $factsOnly
-            $notes += '棋盘识别与已读线索未能同时成立，本次估值暂用数值线索。'
+        # A bad icon or outline need not invalidate the observed position.
+        # With a packed prefix, the last occupied cell still sets a lower bound.
+        $positions = @(foreach ($item in $board) {
+            if ($item.Kind -in '有','空') { $item; continue }
+            [pscustomobject]@{ Id=$item.Id; Row=$item.Row; Column=$item.Column; Kind='有' }
+        })
+        $prefix = Get-AuctionBoardPackingResult -Items $positions -Facts $facts -Fields $fields -BoardCatalog $s.BoardCatalog -AssumeTailOnly $true
+        $retry = if ($prefix.Bounds) { Get-AuctionFusedEvidence @evidence -BoardItems $positions -Packing $prefix }
+        if ($retry -and -not $retry.Warnings.Count) {
+            $fusion = $retry
+            $notes += '轮廓或图标待复核，仍按已确认的格位和数值线索计算。'
             $notes += $geometryNotes
+        } else {
+            $factsOnly = Get-AuctionFusedEvidence @evidence -BoardItems @()
+            if (@($factsOnly.Warnings | Where-Object { $_ }).Count -eq 0) {
+                $fusion = $factsOnly
+                $notes += '棋盘识别与已读线索未能同时成立，本次估值暂用数值线索。'
+                $notes += $geometryNotes
+            }
         }
     }
     if ($null -ne $floor) {
@@ -276,6 +302,7 @@ function Get-AuctionSessionAnalysis {
             if ($rule.Count -ge 0) { $knownClues["$id|Count"]=[string]$rule.Count }
             elseif ($result.Counts.Count -eq 1) { $knownClues["$id|Count"]=[string]($result.Counts[0]) }
             if ($rule.Cells -ge 0) { $knownClues["$id|Tiles"]=[string]$rule.Cells }
+            elseif ($result.Tiles.Count -eq 1) { $knownClues["$id|Tiles"]=[string]($result.Tiles[0]) }
             if ($result -and $result.Low -eq $result.High) { $knownClues["$id|Value"]=[string]$result.Low }
             $quantity=ConvertFrom-AuctionAmount ([string]$knownClues["$id|Count"])
             if ($quantity -and $quantity.Value -eq 0) {
@@ -417,6 +444,7 @@ function ConvertTo-AuctionAdvisorSnapshot {
         NumSamples=$distribution.Scenarios.Count; NumCompatible=$distribution.CompatibleSamples
         BoundLow=$(if (-not $awaitingFloor) { $analyzed.Fusion.Low }); BoundHigh=$(if (-not $awaitingFloor) { $analyzed.Fusion.High })
         ReferenceFloor=$s.ReferenceFloor
+        Quantities=$(if (-not $awaitingFloor) { $analyzed.Fusion.Quantities })
         Facts=$analyzed.Facts; Board=$analyzed.Board; Trace=$trace; Reminder=$reminder
         RoomPrior=$distribution.RoomPrior; RaritySummary=$distribution.RaritySummary; Stats=(Get-AuctionStats -State $s.Statistics)
     }

@@ -49,6 +49,7 @@ namespace AuctionTycoonAdvisor
         public bool AllowRotation { get; set; }
         public int MaxNodes { get; set; }
         public int TimeoutMs { get; set; }
+        public int SampleLimit { get; set; }
 
         public BoardQuestion()
         {
@@ -57,6 +58,7 @@ namespace AuctionTycoonAdvisor
             AssumeTailOnly = true;
             MaxNodes = 30000;
             TimeoutMs = 140;
+            SampleLimit = 1;
         }
     }
 
@@ -105,6 +107,9 @@ namespace AuctionTycoonAdvisor
         public bool AssumptionApplied { get; set; }
         public bool AssumptionRejected { get; set; }
         public BoardBounds Bounds { get; set; }
+        // With a limited search this is a conservative superset of feasible totals.
+        public int[] OccupiedCounts { get; set; }
+        public BoardBounds[] BoundsByOccupied { get; set; }
         public BoardItemResult[] Items { get; set; }
         public BoardProfile[] Profiles { get; set; }
         public BoardLayout[] Examples { get; set; }
@@ -225,6 +230,7 @@ namespace AuctionTycoonAdvisor
             public Cells Mask;
             public int Position;
             public int ItemIndex;
+            public int PrefixLength;
         }
 
         private sealed class Setup
@@ -287,6 +293,33 @@ namespace AuctionTycoonAdvisor
                 MinCount = Math.Min(MinCount, minCount);
                 MaxCount = Math.Max(MaxCount, maxCount);
             }
+
+            public BoardBounds ToBoardBounds(int minTiles, int maxTiles, bool exact)
+            {
+                return new BoardBounds
+                {
+                    ValueMin = MinPrice, ValueMax = MaxPrice,
+                    UnknownItemMin = MinCount, UnknownItemMax = MaxCount,
+                    OccupiedMin = minTiles, OccupiedMax = maxTiles, IsExact = exact
+                };
+            }
+        }
+
+        private static void SetBounds(BoardResult output, AreaBounds[] totals, bool exact)
+        {
+            List<int> occupied = new List<int>();
+            AreaBounds all = new AreaBounds();
+            output.BoundsByOccupied = new BoardBounds[totals.Length];
+            for (int total = 0; total < totals.Length; total++)
+            {
+                AreaBounds row = totals[total];
+                if (!row.Found) continue;
+                output.BoundsByOccupied[total] = row.ToBoardBounds(total, total, exact);
+                occupied.Add(total);
+                all.Include(row.MinPrice, row.MaxPrice, row.MinCount, row.MaxCount);
+            }
+            output.OccupiedCounts = occupied.ToArray();
+            output.Bounds = all.ToBoardBounds(occupied[0], occupied[occupied.Count - 1], exact);
         }
 
         public static BoardResult Solve(BoardQuestion question)
@@ -295,6 +328,8 @@ namespace AuctionTycoonAdvisor
             BoardResult output = new BoardResult
             {
                 Items = new BoardItemResult[0],
+                OccupiedCounts = new int[0],
+                BoundsByOccupied = new BoardBounds[0],
                 Profiles = new BoardProfile[0],
                 Examples = new BoardLayout[0]
             };
@@ -304,40 +339,26 @@ namespace AuctionTycoonAdvisor
                 budget.NodeLimit = Math.Max(1, Math.Min(question.MaxNodes, 1000000));
                 budget.TimeLimit = Math.Max(1, Math.Min(question.TimeoutMs, 10000));
                 Setup setup = Prepare(question);
-                output.Items = GetItems(setup, null);
-                BoardBounds relaxed = Relax(setup);
-                if (relaxed == null) throw new ImpossibleException("Tile and item evidence are inconsistent.");
-
-                bool hasExactTiles = question.OccupiedMin.HasValue && question.OccupiedMin == question.OccupiedMax;
-                bool hasExplicitCells = (question.KnownEmpty != null && question.KnownEmpty.Length > 0) ||
-                    (question.KnownOccupied != null && question.KnownOccupied.Length > 0);
-                bool prefix = question.AssumeTailOnly && (hasExactTiles || hasExplicitCells);
-                Search current = null;
+                AreaBounds[] relaxed = Relax(setup);
+                while (setup.MinTiles <= setup.MaxTiles && !relaxed[setup.MinTiles].Found) setup.MinTiles++;
+                if (setup.MinTiles > setup.MaxTiles) throw new ImpossibleException("Tile and item evidence are inconsistent.");
+                while (!relaxed[setup.MaxTiles].Found) setup.MaxTiles--;
+                Search current = new Search(setup, budget, question.AssumeTailOnly);
                 try
                 {
-                    if (prefix)
-                    {
-                        current = new Search(setup, budget, true);
-                        if (current.TryComplete(output))
-                        {
-                            output.AssumptionApplied = true;
-                            output.Status = "Exact";
-                            return output;
-                        }
-                        output.AssumptionRejected = true;
-                    }
-
-                    current = new Search(setup, budget, false);
                     if (!current.TryComplete(output))
                         throw new ImpossibleException("No board layout matches the supplied evidence.");
+                    output.AssumptionApplied = question.AssumeTailOnly;
                     output.Status = "Exact";
                     return output;
                 }
                 catch (BudgetExceededException)
                 {
-                    output.Bounds = relaxed;
+                    output.AssumptionApplied = question.AssumeTailOnly;
+                    SetBounds(output, relaxed, false);
+                    output.Items = GetItems(setup, null);
                     output.Status = "Limited";
-                    if (current != null && current.FirstExample != null)
+                    if (current.FirstExample != null)
                         output.Examples = new BoardLayout[] { current.FirstExample };
                     output.Message = "Search budget reached. Bounds include every layout allowed by item and tile totals.";
                     return output;
@@ -392,7 +413,7 @@ namespace AuctionTycoonAdvisor
             for (int i = 0; i < items.Length; i++)
             {
                 BoardItem item = items[i];
-                if (item == null || item.Width <= 0 || item.Height <= 0)
+                if (item == null || (!item.IsAnchor && (item.Width <= 0 || item.Height <= 0)))
                     throw new ArgumentException("A shown item has invalid dimensions.");
                 int position = PositionOf(question, item);
                 if (anchors.Has(position))
@@ -403,6 +424,18 @@ namespace AuctionTycoonAdvisor
             required = required.Union(anchors);
             if (required.Overlaps(empty))
                 throw new ImpossibleException("A confirmed cell is both occupied and empty.");
+            // Empty cells can only form a suffix. Apply this before the expensive search
+            // so a timeout cannot lose a bound derived from the last revealed cell.
+            if (question.AssumeTailOnly)
+            {
+                for (int i = 0; i < size; i++)
+                {
+                    if (required.Has(i)) min = Math.Max(min, i + 1);
+                    if (empty.Has(i)) max = Math.Min(max, i);
+                }
+                if (min > max) throw new ImpossibleException("Occupied cells extend past the empty tail.");
+                for (int i = max; i < size; i++) empty.Add(i);
+            }
 
             ShapePrice[] shapes = CollectShapes(question, null, null);
             Dictionary<int, int> shapeIndices = new Dictionary<int, int>();
@@ -413,7 +446,6 @@ namespace AuctionTycoonAdvisor
             }
             Candidate[][] byItem = new Candidate[items.Length][];
             Candidate[][] byPosition = new Candidate[size][];
-            Cells fixedMasks = new Cells();
             for (int i = 0; i < items.Length; i++)
             {
                 BoardItem item = items[i];
@@ -424,33 +456,30 @@ namespace AuctionTycoonAdvisor
                 List<Candidate> fitting = new List<Candidate>();
                 foreach (ShapePrice shape in matches)
                 {
-                    if ((item.Width.HasValue && item.Width != shape.Width) ||
-                        (item.Height.HasValue && item.Height != shape.Height)) continue;
+                    if (!item.IsAnchor && ((item.Width.HasValue && item.Width != shape.Width) ||
+                        (item.Height.HasValue && item.Height != shape.Height))) continue;
                     shape.Index = shapeIndices[ShapeKey(shape.Width, shape.Height)];
                     Candidate candidate = MakeCandidate(question, shape, positions[i], i, empty.Union(otherAnchors));
                     if (candidate != null) fitting.Add(candidate);
                 }
                 if (fitting.Count == 0) throw new ImpossibleException("No catalog shape fits shown item " + (item.Id ?? (i + 1).ToString()) + ".");
                 byItem[i] = fitting.ToArray();
-                if (fitting.Count != 1) continue;
-                if (fixedMasks.Overlaps(fitting[0].Mask)) throw new ImpossibleException("Confirmed rectangles overlap.");
-                fixedMasks = fixedMasks.Union(fitting[0].Mask);
             }
 
+            Cells fixedMasks = PropagateFootprints(byItem);
+            required = required.Union(fixedMasks);
             for (int i = 0; i < items.Length; i++)
             {
-                if (byItem[i].Length > 1)
-                {
-                    List<Candidate> clear = new List<Candidate>();
-                    foreach (Candidate candidate in byItem[i])
-                        if (!fixedMasks.Overlaps(candidate.Mask)) clear.Add(candidate);
-                    if (clear.Count == 0) throw new ImpossibleException("No shown item shape fits beside the confirmed rectangles.");
-                    byItem[i] = clear.ToArray();
-                }
+                // A dashed anchor has no stated dimensions. Whichever remaining
+                // rectangle it is, its bottom-right cell must be inside the prefix.
+                int earliestEnd = size;
+                foreach (Candidate candidate in byItem[i])
+                    earliestEnd = Math.Min(earliestEnd, candidate.PrefixLength);
+                if (question.AssumeTailOnly) min = Math.Max(min, earliestEnd);
                 byPosition[positions[i]] = byItem[i];
             }
 
-            Cells reserved = empty.Union(anchors).Union(fixedMasks);
+            Cells reserved = empty.Union(fixedMasks);
             for (int i = 0; i < size; i++)
             {
                 if (byPosition[i] != null) continue;
@@ -476,6 +505,38 @@ namespace AuctionTycoonAdvisor
                 Empty = empty, Required = required,
                 Items = items, Shapes = shapes, ByItem = byItem, ByPosition = byPosition
             };
+        }
+
+        private static Cells PropagateFootprints(Candidate[][] byItem)
+        {
+            // Cells common to every possible outline belong to that item in any layout.
+            // Removing a conflicting outline can force additional cells on the next pass.
+            Cells occupied = new Cells();
+            Cells[] guaranteed = new Cells[byItem.Length];
+            bool changed;
+            do
+            {
+                changed = false;
+                for (int i = 0; i < byItem.Length; i++)
+                {
+                    Cells others = occupied.Except(guaranteed[i]);
+                    List<Candidate> fitting = new List<Candidate>();
+                    Cells common = new Cells();
+                    foreach (Candidate placement in byItem[i])
+                    {
+                        if (others.Overlaps(placement.Mask)) continue;
+                        common = fitting.Count == 0 ? placement.Mask : common.Intersect(placement.Mask);
+                        fitting.Add(placement);
+                    }
+                    if (fitting.Count == 0) throw new ImpossibleException("Confirmed outlines overlap.");
+                    if (fitting.Count != byItem[i].Length) byItem[i] = fitting.ToArray();
+                    if (common.Equals(guaranteed[i])) continue;
+                    changed = true;
+                    guaranteed[i] = common;
+                    occupied = occupied.Union(common);
+                }
+            } while (changed);
+            return occupied;
         }
 
         private static Cells ReadCells(BoardQuestion question, BoardCell[] supplied)
@@ -547,7 +608,11 @@ namespace AuctionTycoonAdvisor
             for (int y = 0; y < shape.Height; y++)
                 for (int x = 0; x < shape.Width; x++) mask.Add(position + y * question.Columns + x);
             if (blocked.Overlaps(mask)) return null;
-            return new Candidate { Shape = shape, Mask = mask, Position = position, ItemIndex = itemIndex };
+            return new Candidate
+            {
+                Shape = shape, Mask = mask, Position = position, ItemIndex = itemIndex,
+                PrefixLength = position + (shape.Height - 1) * question.Columns + shape.Width
+            };
         }
 
         private static BoardItemResult[] GetItems(Setup setup, HashSet<int>[] supported)
@@ -563,6 +628,7 @@ namespace AuctionTycoonAdvisor
                 {
                     ShapePrice shape = candidate.Shape;
                     if (supported != null && !supported[i].Contains(shape.Index)) continue;
+                    if (setup.Question.AssumeTailOnly && candidate.PrefixLength > setup.MaxTiles) continue;
                     shapes.Add(new BoardShape { Width = shape.Width, Height = shape.Height });
                     min = min.HasValue ? Math.Min(min.Value, shape.Min) : shape.Min;
                     max = max.HasValue ? Math.Max(max.Value, shape.Max) : shape.Max;
@@ -576,9 +642,93 @@ namespace AuctionTycoonAdvisor
             return result;
         }
 
-        private static BoardBounds Relax(Setup setup)
+        private static AreaBounds[] Relax(Setup setup)
         {
-            if (setup.MinTiles > setup.MaxTiles) return null;
+            AreaBounds[] totals = new AreaBounds[setup.Size + 1];
+            if (setup.MinTiles > setup.MaxTiles) return totals;
+            // Test each possible last cell independently. Reuse the area tables until
+            // a new outline or hidden shape can first fit inside the growing prefix.
+            bool[] shownChange = new bool[setup.Size + 1];
+            bool[] hiddenChange = new bool[setup.Size + 1];
+            int[] firstFit = new int[setup.Shapes.Length];
+            List<Candidate>[] placementsAt = new List<Candidate>[setup.Size + 1];
+            for (int i = 0; i < firstFit.Length; i++) firstFit[i] = setup.Size + 1;
+            foreach (Candidate[] placements in setup.ByPosition)
+            foreach (Candidate placement in placements)
+            {
+                int end = setup.Question.AssumeTailOnly ? placement.PrefixLength : 0;
+                if (placementsAt[end] == null) placementsAt[end] = new List<Candidate>();
+                placementsAt[end].Add(placement);
+                if (placement.ItemIndex >= 0) shownChange[end] = true;
+                else firstFit[placement.Shape.Index] = Math.Min(firstFit[placement.Shape.Index], end);
+            }
+            foreach (int end in firstFit)
+                if (end <= setup.MaxTiles) hiddenChange[end] = true;
+
+            AreaBounds[] known = null;
+            AreaBounds[] unknown = null;
+            Cells required = setup.Required;
+            Cells possiblyShown = new Cells();
+            Cells[] shareOneItem = new Cells[setup.Size];
+            for (int total = 0; total <= setup.MaxTiles; total++)
+            {
+                if (setup.Question.AssumeTailOnly && total > 0) required.Add(total - 1);
+                if (placementsAt[total] != null)
+                    foreach (Candidate placement in placementsAt[total])
+                    {
+                        if (placement.ItemIndex >= 0) possiblyShown = possiblyShown.Union(placement.Mask);
+                        else
+                            for (int y = 0; y < placement.Shape.Height; y++)
+                            for (int x = 0; x < placement.Shape.Width; x++)
+                            {
+                                int cell = placement.Position + y * setup.Question.Columns + x;
+                                shareOneItem[cell] = shareOneItem[cell].Union(placement.Mask);
+                            }
+                    }
+                if (total < setup.MinTiles) continue;
+                if (known == null || shownChange[total]) known = CollectShownAreas(setup, total);
+                if (unknown == null || hiddenChange[total]) unknown = CollectUnknownAreas(setup, total, firstFit);
+                Cells gaps = required.Except(possiblyShown);
+                int minHidden = CountSeparatedCells(gaps, shareOneItem);
+                int maxShown = total - gaps.Count();
+                for (int shown = 0; shown <= maxShown; shown++)
+                {
+                    int hidden = total - shown;
+                    if (!known[shown].Found || !unknown[hidden].Found || unknown[hidden].MaxCount < minHidden) continue;
+                    totals[total].Include(known[shown].MinPrice + unknown[hidden].MinPrice,
+                        known[shown].MaxPrice + unknown[hidden].MaxPrice,
+                        Math.Max(minHidden, unknown[hidden].MinCount), unknown[hidden].MaxCount);
+                }
+            }
+            return totals;
+        }
+
+        private static int CountSeparatedCells(Cells gaps, Cells[] shareOneItem)
+        {
+            // Each chosen cell needs a separate hidden item: no possible placement
+            // can cover both it and a cell left for the next iteration.
+            int count = 0;
+            while (gaps.Count() > 0)
+            {
+                int best = -1;
+                int smallest = int.MaxValue;
+                for (int i = 0; i < shareOneItem.Length; i++)
+                {
+                    if (!gaps.Has(i)) continue;
+                    int size = shareOneItem[i].Intersect(gaps).Count();
+                    if (size == 0) return int.MaxValue;
+                    if (size >= smallest) continue;
+                    best = i;
+                    smallest = size;
+                }
+                gaps = gaps.Except(shareOneItem[best]);
+                count++;
+            }
+            return count;
+        }
+
+        private static AreaBounds[] CollectShownAreas(Setup setup, int prefixLength)
+        {
             int capacity = setup.MaxTiles;
             AreaBounds[] known = new AreaBounds[capacity + 1];
             known[0].Include(0, 0, 0, 0);
@@ -590,6 +740,7 @@ namespace AuctionTycoonAdvisor
                     if (!known[area].Found) continue;
                     foreach (Candidate placement in candidates)
                     {
+                        if (setup.Question.AssumeTailOnly && placement.PrefixLength > prefixLength) continue;
                         ShapePrice shape = placement.Shape;
                         int total = area + shape.Area;
                         if (total <= capacity)
@@ -598,32 +749,12 @@ namespace AuctionTycoonAdvisor
                 }
                 known = next;
             }
-
-            AreaBounds[] unknown = CollectUnknownAreas(setup);
-            BoardBounds result = new BoardBounds
-            {
-                ValueMin = long.MaxValue, UnknownItemMin = int.MaxValue, OccupiedMin = int.MaxValue
-            };
-            for (int shown = 0; shown <= capacity; shown++)
-            {
-                if (!known[shown].Found) continue;
-                for (int hidden = Math.Max(0, setup.MinTiles - shown); hidden <= capacity - shown; hidden++)
-                {
-                    if (!unknown[hidden].Found) continue;
-                    result.ValueMin = Math.Min(result.ValueMin, known[shown].MinPrice + unknown[hidden].MinPrice);
-                    result.ValueMax = Math.Max(result.ValueMax, known[shown].MaxPrice + unknown[hidden].MaxPrice);
-                    result.UnknownItemMin = Math.Min(result.UnknownItemMin, unknown[hidden].MinCount);
-                    result.UnknownItemMax = Math.Max(result.UnknownItemMax, unknown[hidden].MaxCount);
-                    result.OccupiedMin = Math.Min(result.OccupiedMin, shown + hidden);
-                    result.OccupiedMax = Math.Max(result.OccupiedMax, shown + hidden);
-                }
-            }
-            return result.OccupiedMin == int.MaxValue ? null : result;
+            return known;
         }
 
-        private static AreaBounds[] CollectUnknownAreas(Setup setup)
+        private static AreaBounds[] CollectUnknownAreas(Setup setup, int prefixLength, int[] firstFit)
         {
-            // Drop placement constraints while preserving possible prices for each total area.
+            // Allow repeated use of fitting shapes, relaxing collisions between hidden items.
             int capacity = setup.MaxTiles;
             AreaBounds[] areas = new AreaBounds[capacity + 1];
             areas[0].Include(0, 0, 0, 0);
@@ -637,6 +768,7 @@ namespace AuctionTycoonAdvisor
                         if (!areas[area].Found) continue;
                         foreach (ShapePrice shape in setup.Shapes)
                         {
+                            if (firstFit[shape.Index] > prefixLength) continue;
                             int total = area + shape.Area;
                             if (total <= capacity)
                                 next[total].Include(areas[area].MinPrice + shape.Min,
@@ -652,6 +784,7 @@ namespace AuctionTycoonAdvisor
             {
                 foreach (ShapePrice shape in setup.Shapes)
                 {
+                    if (firstFit[shape.Index] > prefixLength) continue;
                     int rest = area - shape.Area;
                     if (rest < 0 || !areas[rest].Found) continue;
                     AreaBounds prior = areas[rest];
@@ -664,34 +797,28 @@ namespace AuctionTycoonAdvisor
 
         private sealed class Summary
         {
+            private struct Transition
+            {
+                public Summary Node;
+                public Candidate Placement;
+            }
+
             public bool Found;
-            public long ValueMin;
-            public long ValueMax;
-            public int UnknownMin;
-            public int UnknownMax;
-            public int TilesMin;
-            public int TilesMax;
+            public AreaBounds Incoming;
             public byte[] Profile;
+            private List<Transition> children;
+            private List<Transition> parents;
+            public long Paths;
 
             public void Include(Summary child, Candidate placement)
             {
                 if (!child.Found) return;
-                ShapePrice shape = placement == null ? null : placement.Shape;
-                int unknown = placement != null && placement.ItemIndex < 0 ? 1 : 0;
-                int shapeIndex = unknown == 1 ? shape.Index * 2 : -1;
-                long minValue = child.ValueMin + (shape == null ? 0 : shape.Min);
-                long maxValue = child.ValueMax + (shape == null ? 0 : shape.Max);
-                int minTiles = child.TilesMin + (shape == null ? 0 : shape.Area);
-                int maxTiles = child.TilesMax + (shape == null ? 0 : shape.Area);
+                if (children == null) children = new List<Transition>(2);
+                children.Add(new Transition { Node = child, Placement = placement });
+                int shapeIndex = placement != null && placement.ItemIndex < 0 ? placement.Shape.Index * 2 : -1;
                 if (!Found)
                 {
                     Found = true;
-                    ValueMin = minValue;
-                    ValueMax = maxValue;
-                    UnknownMin = child.UnknownMin + unknown;
-                    UnknownMax = child.UnknownMax + unknown;
-                    TilesMin = minTiles;
-                    TilesMax = maxTiles;
                     Profile = (byte[])child.Profile.Clone();
                     if (shapeIndex >= 0)
                     {
@@ -700,17 +827,45 @@ namespace AuctionTycoonAdvisor
                     }
                     return;
                 }
-                ValueMin = Math.Min(ValueMin, minValue);
-                ValueMax = Math.Max(ValueMax, maxValue);
-                UnknownMin = Math.Min(UnknownMin, child.UnknownMin + unknown);
-                UnknownMax = Math.Max(UnknownMax, child.UnknownMax + unknown);
-                TilesMin = Math.Min(TilesMin, minTiles);
-                TilesMax = Math.Max(TilesMax, maxTiles);
                 for (int i = 0; i < Profile.Length; i += 2)
                 {
                     int increment = i == shapeIndex ? 1 : 0;
                     Profile[i] = (byte)Math.Min(Profile[i], child.Profile[i] + increment);
                     Profile[i + 1] = (byte)Math.Max(Profile[i + 1], child.Profile[i + 1] + increment);
+                }
+            }
+
+            public void Propagate(bool keepPaths)
+            {
+                foreach (Transition edge in children)
+                {
+                    Candidate placement = edge.Placement;
+                    int hidden = placement != null && placement.ItemIndex < 0 ? 1 : 0;
+                    Summary child = edge.Node;
+                    child.Incoming.Include(
+                        Incoming.MinPrice + (placement == null ? 0 : placement.Shape.Min),
+                        Incoming.MaxPrice + (placement == null ? 0 : placement.Shape.Max),
+                        Incoming.MinCount + hidden, Incoming.MaxCount + hidden);
+                    if (!keepPaths) continue;
+                    if (child.parents == null) child.parents = new List<Transition>(2);
+                    child.parents.Add(new Transition { Node = this, Placement = placement });
+                    // Only sampling uses this count. Saturate huge DAGs safely.
+                    child.Paths += Math.Min(long.MaxValue / 2 - child.Paths, Paths);
+                }
+                children = null;
+            }
+
+            public void Trace(long rank, List<Candidate> path)
+            {
+                Summary node = this;
+                while (node.parents != null)
+                {
+                    int index = 0;
+                    while (rank >= node.parents[index].Node.Paths)
+                        rank -= node.parents[index++].Node.Paths;
+                    Transition edge = node.parents[index];
+                    if (edge.Placement != null) path.Add(edge.Placement);
+                    node = edge.Node;
                 }
             }
         }
@@ -729,7 +884,8 @@ namespace AuctionTycoonAdvisor
             private readonly List<Candidate> fixedItems = new List<Candidate>();
             private readonly List<Candidate> activePlacements = new List<Candidate>();
             private readonly Dictionary<State, Summary> memo = new Dictionary<State, Summary>();
-            private readonly Summary success;
+            private readonly Summary[] terminals;
+            private readonly List<Summary> completed = new List<Summary>();
             private readonly Summary failure = new Summary();
             private readonly Cells fixedCells;
             private readonly long fixedMin;
@@ -767,16 +923,6 @@ namespace AuctionTycoonAdvisor
 
                 if (prefix)
                 {
-                    for (int i = 0; i < setup.Size; i++)
-                    {
-                        if (required.Has(i)) minimum = Math.Max(minimum, i + 1);
-                        if (blocked.Has(i)) maximum = Math.Min(maximum, i);
-                    }
-                    if (minimum > maximum)
-                    {
-                        impossible = true;
-                        return;
-                    }
                     for (int i = 0; i < minimum; i++) required.Add(i);
                     for (int i = maximum; i < setup.Size; i++) blocked.Add(i);
                 }
@@ -787,7 +933,7 @@ namespace AuctionTycoonAdvisor
                     availableAfter[i] = availableAfter[i + 1];
                     if (!blocked.Has(i)) availableAfter[i].Add(i);
                 }
-                success = new Summary { Found = true, Profile = new byte[setup.Shapes.Length * 2] };
+                terminals = new Summary[setup.Size + 1];
             }
 
             public bool TryComplete(BoardResult result)
@@ -796,13 +942,17 @@ namespace AuctionTycoonAdvisor
                 int fixedCount = fixedCells.Count();
                 Summary complete = Visit(0, fixedCells, fixedCount, 0);
                 if (!complete.Found) return false;
-                result.Bounds = new BoardBounds
-                {
-                    ValueMin = fixedMin + complete.ValueMin, ValueMax = fixedMax + complete.ValueMax,
-                    UnknownItemMin = complete.UnknownMin, UnknownItemMax = complete.UnknownMax,
-                    OccupiedMin = fixedCount + complete.TilesMin, OccupiedMax = fixedCount + complete.TilesMax,
-                    IsExact = true
-                };
+                // Many paths reach the same remaining board. Push cost and item-count
+                // bounds through those shared states once, in reverse completion order.
+                // This keeps separate totals without a 120-entry table at every node.
+                complete.Incoming.Include(fixedMin, fixedMax, 0, 0);
+                int sampleLimit = Math.Max(1, Math.Min(512, setup.Question.SampleLimit));
+                complete.Paths = 1;
+                for (int i = completed.Count - 1; i >= 0; i--) completed[i].Propagate(sampleLimit > 1);
+                AreaBounds[] totals = new AreaBounds[terminals.Length];
+                for (int i = minimum; i <= maximum; i++)
+                    if (terminals[i] != null) totals[i] = terminals[i].Incoming;
+                SetBounds(result, totals, true);
                 result.Items = GetItems(setup, supported);
                 List<BoardProfile> profiles = new List<BoardProfile>();
                 foreach (ShapePrice shape in setup.Shapes)
@@ -816,7 +966,7 @@ namespace AuctionTycoonAdvisor
                     });
                 }
                 result.Profiles = profiles.ToArray();
-                result.Examples = new BoardLayout[] { FirstExample };
+                result.Examples = SampleLayouts(sampleLimit, result.OccupiedCounts);
                 return true;
             }
 
@@ -870,12 +1020,21 @@ namespace AuctionTycoonAdvisor
                     result.Include(child, candidate);
                 }
                 memo.Add(state, result);
+                if (result.Found) completed.Add(result);
                 return result;
             }
 
             private Summary Accept(int occupied)
             {
-                if (FirstExample != null) return success;
+                Summary success = terminals[occupied];
+                if (success == null)
+                    terminals[occupied] = success = new Summary { Found = true, Profile = new byte[setup.Shapes.Length * 2] };
+                if (FirstExample == null) FirstExample = CreateLayout(occupied);
+                return success;
+            }
+
+            private BoardLayout CreateLayout(int occupied)
+            {
                 List<BoardPlacement> placements = new List<BoardPlacement>();
                 foreach (Candidate candidate in fixedItems) placements.Add(ToPlacement(candidate));
                 foreach (Candidate candidate in activePlacements) placements.Add(ToPlacement(candidate));
@@ -884,8 +1043,82 @@ namespace AuctionTycoonAdvisor
                     int row = left.Row.CompareTo(right.Row);
                     return row != 0 ? row : left.Column.CompareTo(right.Column);
                 });
-                FirstExample = new BoardLayout { OccupiedCount = occupied, Placements = placements.ToArray() };
-                return success;
+                return new BoardLayout { OccupiedCount = occupied, Placements = placements.ToArray() };
+            }
+
+            private static long SampleStride(long paths)
+            {
+                // A coprime stride visits different paths without walking every layout.
+                long stride = Math.Max(1L, (long)(paths * 0.6180339887498949));
+                for (; stride > 1; stride--)
+                {
+                    long a = paths, b = stride;
+                    while (b > 0) { long r = a % b; a = b; b = r; }
+                    if (a == 1) return stride;
+                }
+                return 1;
+            }
+
+            private BoardLayout[] SampleLayouts(int limit, int[] occupied)
+            {
+                if (limit == 1) return new BoardLayout[] { FirstExample };
+                List<BoardLayout> examples = new List<BoardLayout> { FirstExample };
+                long[] rank = new long[terminals.Length];
+                long[] stride = new long[terminals.Length];
+                // Give every other total a turn before drawing the next sample
+                // for the first total. Each rank corresponds to one distinct path.
+                List<int> order = new List<int>();
+                foreach (int total in occupied)
+                {
+                    if (total != FirstExample.OccupiedCount) order.Add(total);
+                    stride[total] = SampleStride(terminals[total].Paths);
+                }
+                if (order.Count >= limit)
+                {
+                    // Spread a short sample across the range, including both extremes.
+                    List<int> spread = new List<int>();
+                    if (limit == 2)
+                    {
+                        int lo = order[0], hi = order[order.Count - 1];
+                        spread.Add(FirstExample.OccupiedCount - lo > hi - FirstExample.OccupiedCount ? lo : hi);
+                    }
+                    else
+                        for (int i = 0; i < limit - 1; i++)
+                            spread.Add(order[i * (order.Count - 1) / (limit - 2)]);
+                    order = spread;
+                }
+                order.Add(FirstExample.OccupiedCount);
+                for (int pass = 0; pass < limit; pass++)
+                {
+                    bool exhausted = true;
+                    foreach (int total in order)
+                    {
+                        Summary terminal = terminals[total];
+                        if (pass >= terminal.Paths) continue;
+                        exhausted = false;
+                        activePlacements.Clear();
+                        terminal.Trace(rank[total], activePlacements);
+                        rank[total] = (rank[total] + stride[total]) % terminal.Paths;
+                        BoardLayout layout = CreateLayout(total);
+                        if (SameLayout(layout, FirstExample)) continue;
+                        examples.Add(layout);
+                        if (examples.Count >= limit) return examples.ToArray();
+                    }
+                    if (exhausted) break;
+                }
+                return examples.ToArray();
+            }
+
+            private static bool SameLayout(BoardLayout a, BoardLayout b)
+            {
+                if (a.OccupiedCount != b.OccupiedCount || a.Placements.Length != b.Placements.Length) return false;
+                for (int i = 0; i < a.Placements.Length; i++)
+                {
+                    BoardPlacement left = a.Placements[i], right = b.Placements[i];
+                    if (left.Row != right.Row || left.Column != right.Column ||
+                        left.Width != right.Width || left.Height != right.Height) return false;
+                }
+                return true;
             }
 
             private BoardPlacement ToPlacement(Candidate candidate)

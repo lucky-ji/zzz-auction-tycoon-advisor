@@ -38,6 +38,18 @@ namespace AuctionTycoonCapture
 
         public static void ApplyBrightTextMask(Bitmap bitmap, int threshold)
         {
+            ConvertTextPixels(bitmap, threshold);
+        }
+
+        // A colored tier letter may be invisible in standard grayscale. Keep
+        // its brightest channel and antialiasing for the second OCR pass.
+        public static void ApplyColorTextMask(Bitmap bitmap)
+        {
+            ConvertTextPixels(bitmap, null);
+        }
+
+        private static void ConvertTextPixels(Bitmap bitmap, int? threshold)
+        {
             var box = new Rectangle(Point.Empty, bitmap.Size);
             var data = bitmap.LockBits(box, System.Drawing.Imaging.ImageLockMode.ReadWrite,
                 System.Drawing.Imaging.PixelFormat.Format32bppRgb);
@@ -51,7 +63,9 @@ namespace AuctionTycoonCapture
                     for (int i = 0; i < pixels.Length; i += 4)
                     {
                         // White and yellow text retain strong red and green channels.
-                        byte mono = Math.Min(pixels[i + 1], pixels[i + 2]) >= threshold ? (byte)0 : (byte)255;
+                        byte mono = threshold.HasValue
+                            ? (Math.Min(pixels[i + 1], pixels[i + 2]) >= threshold.Value ? (byte)0 : (byte)255)
+                            : Math.Max(pixels[i], Math.Max(pixels[i + 1], pixels[i + 2]));
                         pixels[i] = pixels[i + 1] = pixels[i + 2] = mono;
                     }
                     Marshal.Copy(pixels, 0, row, pixels.Length);

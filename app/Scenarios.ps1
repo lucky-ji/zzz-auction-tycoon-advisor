@@ -83,16 +83,27 @@ function Get-AuctionScenarioRaritySummary {
 }
 
 function New-AuctionRangeScenarios {
-    param($Low,$High,$ReferenceLow,$ReferenceHigh,$RoomPrior)
+    param($Low,$High,$ReferenceLow,$ReferenceHigh,$RoomPrior,$Domain,[int]$PriceStep=1)
     if ($null -eq $Low -or $null -eq $High -or $High -lt $Low -or $High -le 0) { return }
     if ($Low -eq $High) {
         [pscustomobject]@{ Value=[int]$Low; Weight=1.0; Signals=$null }
         return
     }
+    if ($Domain -and $Domain.Feasible) {
+        foreach ($value in $Domain.PriceGrid(45)) {
+            $weight=[AuctionTycoon.ScenarioSearch]::ReferenceValueWeight($value,$ReferenceLow,$ReferenceHigh,$RoomPrior.Center,$RoomPrior.LogSpread)
+            [pscustomobject]@{ Value=$value; Weight=$weight; Signals=$null }
+        }
+        return
+    }
+    $Low=[math]::Ceiling($Low / $PriceStep) * $PriceStep
+    $High=[math]::Floor($High / $PriceStep) * $PriceStep
+    if ($Low -gt $High) { return }
     $start=[math]::Log(1 + [double]$Low / 25000)
     $end=[math]::Log(1 + [double]$High / 25000)
     for ($i=0; $i -lt 45; $i++) {
-        $value=[int][math]::Max($Low,[math]::Min($High,[math]::Round(25000 * ([math]::Exp($start + ($end-$start) * $i / 44) - 1))))
+        $target=25000 * ([math]::Exp($start + ($end-$start) * $i / 44) - 1)
+        $value=[int][math]::Max($Low,[math]::Min($High,[math]::Round($target / $PriceStep) * $PriceStep))
         $weight=[AuctionTycoon.ScenarioSearch]::ReferenceValueWeight($value,$ReferenceLow,$ReferenceHigh,$RoomPrior.Center,$RoomPrior.LogSpread)
         [pscustomobject]@{ Value=$value; Weight=$weight; Signals=$null }
     }
@@ -133,6 +144,7 @@ function Get-AuctionValuationScenarios {
             $q.RoomLogSpread = $roomPrior.LogSpread
         }
         $q.PackedTail = $source.TailPossible
+        if ($source.Layouts) { $q.Layouts=$source.Layouts }
 
         $names = [System.Collections.Generic.List[string]]::new()
         $rules = [System.Collections.Generic.List[AuctionTycoon.PriceQuestion]]::new()
@@ -181,19 +193,10 @@ function Get-AuctionValuationScenarios {
         }
         $q.Anchors = [AuctionTycoon.ScenarioAnchor[]]@($anchored | Where-Object { $_ })
         $batch = [AuctionTycoon.ScenarioSearch]::new($q).Run()
-        if ($batch.Scenarios.Count -lt 5 -and $q.PackedTail -and $q.Anchors.Count -gt 0) {
-            $q.PackedTail = $false
-            $q.BudgetMs = 220
-            $alternate = [AuctionTycoon.ScenarioSearch]::new($q).Run()
-            if ($alternate.CompatibleSamples -gt $batch.CompatibleSamples -or
-                ($alternate.CompatibleSamples -eq $batch.CompatibleSamples -and $alternate.ApproximateScenarios.Count -gt $batch.ApproximateScenarios.Count)) {
-                $batch = $alternate
-            }
-        }
     }
 
+    $domain=$Fusion.ScopeResults.All
     $jointRows=@($batch.Scenarios | Where-Object { $_ })
-    $approximate=@($batch.ApproximateScenarios | Where-Object { $_ })
     $rows=$jointRows
     $rarity = @(Get-AuctionScenarioRaritySummary -Rows $jointRows)
     $method = $batch.Method
@@ -216,17 +219,15 @@ function Get-AuctionValuationScenarios {
             }
         }
         if ($Fusion.Warnings.Count -eq 0) {
-            $range=@(New-AuctionRangeScenarios $low $high $referenceLow $referenceHigh $roomPrior)
+            $step=if (-not $domain -and $Catalog.Count -and -not @($Catalog | Where-Object { [int]$_.Value % 50 }).Count) { 50 } else { 1 }
+            $range=@(New-AuctionRangeScenarios $low $high $referenceLow $referenceHigh $roomPrior $domain $step)
             $method = if ($needsRoomRange -and $roomPrior) { '按场次宽范围生成的假设情景，缺少足够联合样本' }
+                elseif ($domain) { '按离散金额估算，联合样本不足，权重为假设' }
                 else { '范围情景，权重为假设，暂无足够联合样本' }
             if ($jointRows.Count -gt 0) {
                 $rangeShare=12.0/(12.0+$jointRows.Count)
                 $rows=@(Join-AuctionValuationScenarios $jointRows $range $rangeShare)
-                $method='少量满足全部约束的组合，合并宽范围情景'
-            } elseif ($approximate.Count -ge 4) {
-                $rangeShare=1.0-0.55*[math]::Min(1.0,$approximate.Count/12.0)
-                $rows=@(Join-AuctionValuationScenarios $approximate $range $rangeShare)
-                $method='件数、占格与明确金额一致的组合，部分均价仍有误差'
+                $method='少量满足全部约束的组合，合并离散估值情景'
             } else { $rows=$range }
         }
     }
@@ -234,7 +235,7 @@ function Get-AuctionValuationScenarios {
     $unknownFill=$allRule -and $allRule.Count -lt 0 -and $allRule.Cells -lt 0
     $sparse=$compatible -ge 5 -and ($compatible -lt 18 -or $unknownFill)
     if ($sparse -and $null -ne $Fusion.Low -and $null -ne $Fusion.High -and $Fusion.Low -lt $Fusion.High) {
-        $range=@(New-AuctionRangeScenarios $Fusion.Low $Fusion.High $referenceLow $referenceHigh $roomPrior)
+        $range=@(New-AuctionRangeScenarios $Fusion.Low $Fusion.High $referenceLow $referenceHigh $roomPrior $domain)
         $rangeShare=if ($compatible -lt 18) { 0.24 } else { 0.12 }
         if ($unknownFill -and $hasReference) {
             # A large number of draws cannot make up for unknown box contents.
@@ -242,7 +243,7 @@ function Get-AuctionValuationScenarios {
             $rangeShare=[math]::Max($rangeShare,0.75 - 0.30*[math]::Min(1.0,$confirmedSlots/36.0))
         }
         $rows=@(Join-AuctionValuationScenarios $jointRows $range $rangeShare)
-        $method += '，按未揭晓程度保留宽范围情景'
+        $method += '，按未揭晓程度保留离散估值情景'
     }
     if ($roomPrior -and $rows.Count -gt 0) {
         $method += (' · {0}先验（未校准）' -f $roomPrior.Name)

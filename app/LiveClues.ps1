@@ -1,10 +1,12 @@
 ﻿$script:AuctionLiveCategories = '工业物资','日用服饰','收藏纪念','音像文件','战术装备','珠宝饰品'
 
+if (-not (Test-Path Function:Repair-AuctionClueText)) { . (Join-Path $PSScriptRoot 'ClueEvidence.ps1') }
+
 function ConvertFrom-AuctionLiveClueText {
     param([AllowEmptyString()][string]$Text)
-    $plain = $Text.Normalize([Text.NormalizationForm]::FormKC) -replace '\s',''
-    $plain = $plain -replace '占相','占格' -replace '鸵廓|驼廓|轮郭|輪廓','轮廓' -replace '髓机|隨機','随机' -replace '縣品|撼品|溘品','藏品' -replace '占格(?=多)','占格最'
-    $plain = $plain -replace '工[韭業]物[资資]','工业物资' -replace '收[記记]念|收藏紀念','收藏纪念' -replace '战.{0,2}[装裝裴].{0,2}(?=类)','战术装备'
+    $plain = Repair-AuctionClueText $Text
+    $plain = $plain -replace '占相','占格' -replace '鸵廓|驼廓|轮郭|輪廓','轮廓' -replace '髓机|隨機','随机' -replace '占格(?=多)','占格最'
+    $plain = $plain -replace '战[术術*]?[装裝裴][备備西0]?(?=类)','战术装备'
     # Keep the visible count and repair the missing glyphs only in a known reveal title.
     $plain = $plain -replace '(?:随机|跹机|^机)显示(?<count>[1-9]\d?)件?[藏纖蒓]?品(?=的(?:品质|品类|轮廓|完整信息))','随机显示${count}件藏品'
     $scope = 'Unknown'
@@ -13,11 +15,11 @@ function ConvertFrom-AuctionLiveClueText {
     $metric = ''
     $kind = 'Unknown'
     if ($plain -match '占格恰?好(?:为|為)(?<area>\d{1,2})[格相]') { $scope = 'Area'; $key = $Matches.area }
-    elseif ($plain -match '(?<rank>[CBASZ])(?:[级級趿圾]|(?=品))') { $scope = 'Quality'; $key = $Matches.rank.ToUpperInvariant() }
+    elseif ($plain -match '(?<rank>[CBASZ])(?:[级級趿圾]|(?=[藏物]?品))') { $scope = 'Quality'; $key = $Matches.rank.ToUpperInvariant() }
     else {
         $category = @($script:AuctionLiveCategories | Where-Object { $plain.Contains($_) })
         if ($category.Count -eq 1) { $scope = 'Category'; $key = $category[0] }
-        elseif ($plain -match '(?:所有|全部|本场|本場|本箱|盲盒|全场)(?:的)?藏品') { $scope = 'All' }
+        elseif ($plain -match '(?:所有|全部|本场|本場|本箱|盲盒|全场)(?:的)?(?:藏品|物品)') { $scope = 'All' }
     }
     if ($plain -match '(?:随机(?:显示)?|^机显示)(?<n>\d{1,2})(?:件|(?=藏品))') {
         $revealCount = [int]$Matches.n
@@ -25,8 +27,8 @@ function ConvertFrom-AuctionLiveClueText {
     }
     if ($plain -match '占格(?:最多|最大)') { $scope = 'Largest'; $key = '' }
     if ($plain -match '最高(?:品[质質]|稀有度)') { $kind = 'Statistic'; $metric = 'HighestQuality'; $scope = 'All' }
-    elseif ($plain -match '平均(?:每格|单格|單格)|(?:每格|每占用一格)(?:的)?平均') { $kind = 'Statistic'; $metric = 'TileMean' }
-    elseif ($plain -match '平均(?:单件|單件|单价|單價|价[值佰]|價值)|(?:单件|單件)平均') { $kind = 'Statistic'; $metric = 'ItemMean' }
+    elseif ($plain -match '平均[每单]?格|(?:每格|单格|占格|每占用一格)的?(?:平均|均价)') { $kind = 'Statistic'; $metric = 'TileMean' }
+    elseif ($plain -match '平均(?:[单每]?件|单价(?!值)|价[值佰格])|[单每]件平均') { $kind = 'Statistic'; $metric = 'ItemMean' }
     elseif ($plain -match '总占(?:用)?[格相]|總[占佔](?:用)?格|共占(?:用)?\S{0,8}格|占[格相]数?(?:为|為)[?\d]+[格相]') { $kind = 'Statistic'; $metric = 'Tiles' }
     elseif ($plain -match '总[件数數]|總[件数數]|总数量|總數量|[数數]量(?:为|為)|为[?\d]+件[。.!·]?') { $kind = 'Statistic'; $metric = 'Count' }
     elseif ($plain -match '(?:总|總)[价價][值佰]|价[值佰]总和|價值總和|占格(?:最多|最大).{0,10}价值') { $kind = 'Statistic'; $metric = 'Value' }
@@ -291,6 +293,16 @@ function Read-AuctionAgentSelection {
     }
 }
 
+function Read-AuctionRevealedCard {
+    param($Option)
+    if (-not $Option.WonOrRevealed -or $Option.Available -or $Option.Text -match '[?？]' -or
+        $Option.Scope -notin 'All','Quality','Category','Area' -or $Option.Kind -ne 'Statistic') { return }
+    $rows = @(Read-AuctionClueRecordText $Option.Text)
+    if ($rows.Count -ne 1 -or $rows[0].Id -ne "$($Option.Scope)|$($Option.Key)|$($Option.Metric)") { return }
+    $rows[0].Source = 'Card'
+    $rows[0]
+}
+
 function Read-AuctionLiveClues {
     param([Parameter(Mandatory)]$Bitmap,[Parameter(Mandatory)]$Engine,$DigitsEngine,
         [ValidateSet('purchase','rare','public','early','auction','settled','unknown')][string]$Stage='unknown')
@@ -325,6 +337,13 @@ function Read-AuctionLiveClues {
                 $graphics.DrawImage($Bitmap,[Drawing.Rectangle]::new(8,248,172,29),$source,[Drawing.GraphicsUnit]::Pixel)
             } finally { $graphics.Dispose() }
             $panel = Read-AuctionBitmapText -Bitmap $atlas -Engine $Engine -Scale 3.5
+            $colorPass = $null
+            # Only retry revealed quantity lines missing a rank. Question-mark
+            # options must remain unknown if a colored quality letter is absent.
+            if (($panel.Text -replace '\s','') -match '为\d{1,3}[件格相]') {
+                [AuctionTycoonCapture.ScreenTools]::ApplyColorTextMask($atlas)
+                $colorPass = Read-AuctionBitmapText -Bitmap $atlas -Engine $Engine -Scale 3.5
+            }
         } finally { $atlas.Dispose() }
         $footer = (($panel.Lines | Where-Object Y -ge 245).Text -join '') -replace '\s',''
         if ($Stage -eq 'purchase' -and $footer -match '已[购購][^\d]?(?<n>[0-2])\s*[/／]\s*(?<max>[12])') {
@@ -332,14 +351,37 @@ function Read-AuctionLiveClues {
             $purchaseLimit = [int]$Matches.max
         }
         for ($slot=0; $slot -lt 3; $slot++) {
-            $lines = @($panel.Lines | Where-Object { $_.Y -ge $slot*84 -and $_.Y -lt ($slot*84 + 76) } | Sort-Object Y)
+            $lines = @($panel.Lines | Where-Object { $_.Y -ge $slot*84 -and $_.Y -lt ($slot*84 + 76) } | Sort-Object Y,X)
             $raw = ($lines.Text -join ' ').Trim()
             if (-not $raw) { continue }
             $parsed = ConvertFrom-AuctionLiveClueText -Text $raw
+            # A missing glyph in 平均单…价值 can flip the denominator. Re-read
+            # just that title at a different scale, keeping the first pass's
+            # original digits and requiring the same group on both readings.
+            if ($parsed.Scope -ne 'Unknown' -and $parsed.Text -match '平均单#?价值') {
+                foreach ($scale in 4,3.5) {
+                    $detail = Read-AuctionLiveArea $Bitmap $Engine 900 (166+$slot*145) 306 62 $scale
+                    $other = ConvertFrom-AuctionLiveClueText ($detail.Lines.Text -join '')
+                    if ($other.Scope -eq $parsed.Scope -and $other.Key -eq $parsed.Key -and $other.Text -match '平均单[件格]价值') {
+                        $parsed = ConvertFrom-AuctionLiveClueText ($parsed.Text -replace '平均单#?价值',$Matches[0])
+                        break
+                    }
+                }
+            }
             $button = Get-AuctionLiveSourceRectangle $Bitmap 1085 (266 + $slot*145) 91 20
             $check = Get-AuctionLiveSourceRectangle $Bitmap 1128 (219 + $slot*145) 67 67
             $active = (Test-AuctionLivePixels $Bitmap $button White) -gt 0.028
             $hasCheck = (Test-AuctionLivePixels $Bitmap $check Green) -gt 0.11
+            if ($hasCheck -and $colorPass -and $parsed.Scope -eq 'Unknown' -and $parsed.Text -notmatch '[?？]') {
+                $retry = @($colorPass.Lines | Where-Object { $_.Y -ge $slot*84 -and $_.Y -lt ($slot*84 + 76) } | Sort-Object Y,X)
+                $other = ConvertFrom-AuctionLiveClueText ($retry.Text -join '')
+                if ($parsed.Text -match '为(\d{1,3}[件格])[。·!]?$') {
+                    $result = $Matches[1]
+                    if ($other.Scope -eq 'Quality' -and $other.Metric -eq $parsed.Metric -and $other.Text -match "为$result[。·!]?$") {
+                        $parsed = $other
+                    }
+                }
+            }
             $cost = $null
             $currentPrice = $null
             $ownLeading = $false

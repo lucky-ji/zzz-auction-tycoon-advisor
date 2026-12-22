@@ -506,7 +506,8 @@ function Get-AuctionGameEvidencePanel {
     if ($tableHighlighted) {
         $labels = Read-AuctionGameArea $Canvas @(738,111,461,43) $Engine $DigitsEngine
         $compact = $labels.Text -replace '\s',''
-        if ($compact -match '总件数|總件數' -and $compact -match '占格数|占格數|平均单价|平均單價') { return 'table' }
+        $titles = @('件[数數該薮]','[价價][值佰]','[平半][均钧][单單][价價佾]','[占佔][格相袼][数數該薮]' | Where-Object { $compact -match $_ })
+        if ($titles.Count -ge 2) { return 'table' }
     } else {
         $colors = @($Canvas.GetPixel(670,83),$Canvas.GetPixel(673,111),$Canvas.GetPixel(678,89))
         if (@($colors | Where-Object { $_.R -gt 70 -and [Math]::Abs($_.R - $_.G) -lt 13 -and [Math]::Abs($_.G - $_.B) -lt 13 }).Count -ge 2) {
@@ -747,8 +748,8 @@ function Read-AuctionGameBitmap {
             }
 
             if ($reading.EvidencePanel -and -not $inTransition) {
-                $panelHeight = if ($reading.EvidencePanel -eq 'table') { 477 } else { 552 }
-                $rightPanel = $canvas.Clone([Drawing.Rectangle]::new(680,106,540,$panelHeight), [Drawing.Imaging.PixelFormat]::Format32bppRgb)
+                # The last visible table row can extend below y=640.
+                $rightPanel = $canvas.Clone([Drawing.Rectangle]::new(680,106,540,556), [Drawing.Imaging.PixelFormat]::Format32bppRgb)
                 try {
                     $mode = if ($reading.EvidencePanel -eq 'table') { 'Table' } else { 'Record' }
                     $facts = Read-AuctionClueCapture -Bitmap $rightPanel -Engine $Engine -Mode $mode
@@ -830,6 +831,9 @@ function Read-AuctionGameBitmap {
             } elseif ($phase -in 'purchase','rare','public','early' -and -not $reading.EvidencePanel -and -not $inTransition -and (Get-Command Read-AuctionLiveClues -ErrorAction SilentlyContinue)) {
                 $live = Read-AuctionLiveClues -Bitmap $canvas -Engine $Engine -DigitsEngine $DigitsEngine -Stage $phase
                 $reading.ClueOptions = $live.Options
+                # The green check means the result itself is visible. Keep it
+                # separate from bids and fees and require normal frame confirmation.
+                $reading.Facts = @(foreach ($option in $live.Options) { Read-AuctionRevealedCard $option })
                 $reading.EarlyAvailable = $live.EarlyAvailable
                 $reading.EarlyEligible = $live.EarlyAvailable
                 $reading.Purchased = $live.Purchased

@@ -7,6 +7,47 @@
     '珠宝饰品' = '珠宝饰品'; '珠寶飾品' = '珠宝饰品'
 }
 
+# Only the fixed label is repairable. Require three matching category characters
+# and the following item label. Never wildcard a number, rank, unit or question mark.
+$script:AuctionCluePatterns = @(
+    $labels = @($script:AuctionClueCategories.Values | Sort-Object -Unique) +
+        @('平均单格价值','平均单件价值','单格平均价值','单件平均价值')
+    foreach ($label in $labels) {
+        $isMean = $label.Length -gt 4
+        $variants = @(for ($i = 0; $i -lt $label.Length; $i++) {
+            if ($isMean -and $label[$i] -in '件','格') { continue }
+            $label.Substring(0,$i) + '[\u3400-\u9fff]?' + $label.Substring($i+1)
+        })
+        $suffix = if ($isMean) { '(?=为|是|[:=?\d]|$)' } else { '(?=[类類]?[藏物]?品(?:的|,|其|平均|总|共|每|单))' }
+        [pscustomobject]@{ Name=$label; Pattern=[regex]('(?:' + ($variants -join '|') + ')' + $suffix) }
+    }
+)
+
+function Repair-AuctionClueText {
+    param([AllowEmptyString()][string]$Text)
+    $plain = $Text.Normalize([Text.NormalizationForm]::FormKC) -replace '\s',''
+    $plain = $plain -replace '總','总' -replace '單','单' -replace '價','价' -replace '為','为' -replace '佔','占' -replace '數','数'
+    $plain = $plain -replace '工翱资(?=[撼藏纖蕕]品)','工业物资' -replace '工[韭業]物[资資]?','工业物资' -replace '收[記记紀]念','收藏纪念' -replace '服饰日用(?=类)','日用服饰'
+    $plain = $plain -replace '([CBASZ])[趿圾級](?=[\u3400-\u9fff]?品)','$1级' -replace '所[襇襴禰祠](?=[CBASZ占])','所有'
+    $plain = $plain -replace '([单每占用\d])[相袼恪](?=均|平|价|估|的|数|該|薮|恰|好|为|[。·!]|$)','$1格'
+    $plain = $plain -replace '每占用一格','每格' -replace '占格[該薮]','占格数' -replace '占福?(?=恰好为\d{1,2}格)','占格'
+    $plain = $plain -replace '(占格恰好为(?:1|2|4|6|9|12))(?=的[藏物]?品)','$1格' -replace '平均[掣草輦](?=[件格])','平均单'
+    # The character distinguishing 件 from 格 must be present. In particular
+    # 平均单价值 cannot be attributed to either denominator with confidence.
+    $plain = $plain -replace '(?:平[均钧勻筠]|[平半乎]均)([单每]?[格件])(?:[价佾估][值佰]|值|单价|估价)','平均$1价值'
+    $plain = $plain -replace '([单每]?[格件])的?(?:平[均钧勻筠]|[平半乎]均)(?:[价佾估][值佰]|值|单价|估价)','$1平均价值'
+    # These glyphs occur in place of 藏. Do not infer a whole-lot scope when
+    # a colored rank between 所有 and 藏品 may have vanished during OCR.
+    $plain = $plain -replace '(?<!所有)(?<!全部)[縣撼溘纖蕕蒓菰]品','藏品'
+    foreach ($entry in $script:AuctionClueCategories.GetEnumerator()) {
+        if ($entry.Key -ne $entry.Value) { $plain = $plain.Replace($entry.Key,$entry.Value) }
+    }
+    foreach ($entry in $script:AuctionCluePatterns) {
+        if (-not $plain.Contains($entry.Name)) { $plain = $entry.Pattern.Replace($plain,$entry.Name) }
+    }
+    $plain
+}
+
 # Normalized silhouettes used by the confirmed glyphs in the clue table.
 $script:AuctionClueCategoryGlyphs = @{
     '工业物资' = @(960,4088,16380,16382,8184,33761,57731,61455,65087,65151,65151,65151,32383,15996,3696,576)
@@ -37,24 +78,25 @@ function New-AuctionClueEvidence {
 
 function Read-AuctionClueRecordText {
     param([AllowEmptyString()][string]$Text)
-    $lines = @($Text -split '\r?\n' | ForEach-Object {
-        $_.Normalize([Text.NormalizationForm]::FormKC) -replace '[\p{Zs}\t]', ''
-    })
+    $clean = $Text.Normalize([Text.NormalizationForm]::FormKC) -replace '[\p{Zs}\t]', '' -replace '\r\n?', "`n"
+    # A long result can wrap in the middle of the fixed label or a grouped number.
+    $clean = $clean -replace '(?<=[\d][.,])\n(?=\d)|(?<=[为為:=])\n(?=[\d?])|(?<=[均单單每格件价價])\n(?=(?:格|件|[单單][格件]|[价價]值|值)[为為:=\d价價])',''
+    $lines = @($clean -split '\n|(?<=。)' | Where-Object { $_ } | ForEach-Object { Repair-AuctionClueText $_ })
     $categories = ($script:AuctionClueCategories.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $amount = '(?<raw>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?[万萬亿億KkMm]?)'
-    $scopes = '(?:所[^，。]{0,2}|全部)?占[格相]恰?好(?:为|為)(?<area>\d{1,2})[格相]的?(?:[藏物]品|.{0,2}品)|(?:所[有襇襴禰]|全部)(?<quality>[CBASZ])(?:[级級]|(?=.{0,2}品))(?:.{0,2}品)?|(?:所有|全部)?(?<category>' + $categories + ')[类類]?(?:藏品|物品)|(?<whole>(?:本[场場箱局]|(?:盲盒|盒玩)(?:内|內|中)?)(?:全部|所有)?(?:藏品|物品)|(?:所有|全部)(?:藏品|物品))'
+    $scopes = '占格恰?好为(?<area>\d{1,2})格的?[藏物]?品|(?:所有|全部)(?<quality>[CBASZ])(?:级(?:[藏物]?品)?|[藏物]?品)|(?:所有|全部)?(?<category>' + $categories + ')[类類]?[藏物]?品|(?<whole>(?:本[场場箱局]|(?:盲盒|盒玩)(?:内|內|中)?)(?:全部|所有)?(?:藏品|物品)|(?:所有|全部)(?:藏品|物品))'
     $forms = @(
-        @{ Metric='Count'; Pattern='(?:总件数|總件數|总数量|總數量|总数|總數|数量|數量|共(?:有|计|計)?)' }
-        @{ Metric='Tiles'; Pattern='(?:总占格数?|總占格數?|总占用格数|總佔用格數|共占(?:用)?)' }
-        @{ Metric='TileMean'; Pattern='(?:平均每格(?:价值|價值|单价|單價)|每(?:占用一)?格(?:的)?平均(?:价值|價值|单价|單價)|平均单格(?:价值|價值)|平均單格(?:价值|價值))' }
-        @{ Metric='ItemMean'; Pattern='(?:平均(?:单件价?值|單件價?值|单价|單價)|单件平均价值|單件平均價值|平均(?:价值|價值))' }
-        @{ Metric='Value'; Pattern='(?:总价值|總價值|价值总和|價值總和|价值合计|價值合計)' }
+        @{ Metric='Count'; Pattern='(?:总件数|总数量|总数|数量|共(?:有|计|計)?)' }
+        @{ Metric='Tiles'; Pattern='(?:总?占格数?|总占用格数|共占(?:用)?)' }
+        @{ Metric='TileMean'; Pattern='(?:平均[单每]?格(?:价值|单价|价格|价)|(?:每占用一|每|单|占)格的?(?:平均(?:价值|单价|估价|估值|价格)|均价))' }
+        @{ Metric='ItemMean'; Pattern='(?:平均(?:[单每]?件价值|单价|价值|价格)|[单每]件平均价值)' }
+        @{ Metric='Value'; Pattern='(?:总价值|价值总和|价值合计)' }
     )
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        if ($line -match '[?？]|可能为以下藏品|可能為以下藏品|随机显示|隨機顯示') { continue }
+        if ($line -match '[?？]|可能为以下藏品|随机|隨機|候选|候選') { continue }
         # Catalog candidate cards have a generic average label followed by a colon.
-        if ($line -match '^(?:所有|全部)藏品(?:的)?平均[价價]值[:：]') { continue }
+        if ($line -match '(?:所有|全部)藏品(?:的)?平均价值[:：]') { continue }
         if ($line -match '本(?:[场場])?(?:藏)?品的(?:最|0)?高品质(?:为|為)(?<quality>[CBASZ])(?:级|級)?[。.!！]?$') {
             New-AuctionClueEvidence 'All' '' 'HighestQuality' $Matches.quality 'Record'
             continue
@@ -62,9 +104,10 @@ function Read-AuctionClueRecordText {
         $scopeMatch = [regex]::Match($line, $scopes, 'IgnoreCase')
         if (-not $scopeMatch.Success) { continue }
         $tail = $line.Substring($scopeMatch.Index + $scopeMatch.Length)
-        if ($tail -notmatch '[\d?]' -and $i + 1 -lt $lines.Count -and $lines[$i + 1] -match '^(?:其|平均|每格|总|總|[为為:：=]|\d)') {
+        if ($tail -notmatch '[\d?]' -and $i + 1 -lt $lines.Count -and $lines[$i + 1] -match '^(?:其|平均|每格|单格|单件|总|[为:=]|\d)') {
             $tail += $lines[$i + 1]
         }
+        if ($tail -match '[?？]') { continue }
         $scope = 'All'
         $key = ''
         if ($scopeMatch.Groups['quality'].Success) { $scope = 'Quality'; $key = $scopeMatch.Groups['quality'].Value.ToUpperInvariant() }
@@ -77,7 +120,7 @@ function Read-AuctionClueRecordText {
         $found = $false
         foreach ($form in $forms) {
             $unit = switch ($form.Metric) { Count { '件' }; Tiles { '格' }; default { '' } }
-            $hit = [regex]::Match($tail, $form.Pattern + '(?:为|為|是)?[:：=]?' + $amount + $unit + '(?![\d,\.万萬亿億kKmM])')
+            $hit = [regex]::Match($tail, '^(?:的|,)?其?' + $form.Pattern + '(?:为|是)?[:=]?' + $amount + $unit + '[。!·]?$')
             if ($hit.Success) {
                 $found = $true
                 New-AuctionClueEvidence $scope $key $form.Metric $hit.Groups['raw'].Value 'Record'
@@ -85,7 +128,7 @@ function Read-AuctionClueRecordText {
         }
         # Windows OCR may drop parts of a short colored tier clue. The fully read
         # scope, result verb and unit still distinguish “为20件” from questions.
-        if (-not $found -and $scope -eq 'Quality' -and $tail -match '^[^?？。；]{0,15}(?:为|為)(?<quantity>\d{1,3})(?<unit>件|格|相)[。.!！·]?$') {
+        if (-not $found -and $scope -eq 'Quality' -and $tail -match '^的?[总数量0口薮該能占格]{1,5}为(?<quantity>\d{1,3})(?<unit>件|格|相)[。.!！·]?$') {
             $metric = if ($Matches.unit -eq '件') { 'Count' } else { 'Tiles' }
             New-AuctionClueEvidence $scope $key $metric $Matches.quantity 'Record'
         }
@@ -210,10 +253,10 @@ function Get-AuctionClueAreaFromGlyph {
 function Get-AuctionClueTableColumns {
     param([object[]]$Lines)
     $headers = @(
-        @{ Metric='Count'; Title='^(?:[总總忠])?件[数數該]$' }
+        @{ Metric='Count'; Title='^(?:[总總忠])?件[数數該薮]$' }
         @{ Metric='Value'; Title='^(?:[总總忠])?[价價][值佰]$' }
-        @{ Metric='ItemMean'; Title='^平均[单單][价價]$' }
-        @{ Metric='Tiles'; Title='^(?:[总總忠])?[占佔][格相][数數該]?$' }
+        @{ Metric='ItemMean'; Title='^[平半][均钧][单單][价價佾]$' }
+        @{ Metric='Tiles'; Title='^(?:[总總忠])?[占佔][格相袼][数數該薮]?$' }
     )
     $normalized = @($Lines | ForEach-Object {
         if ($null -ne $_.X -and $_.Width -gt 0) {
@@ -227,7 +270,7 @@ function Get-AuctionClueTableColumns {
             if ($match.Count -eq 1) { [pscustomobject]@{ Index = $i; X = $match[0].X; Y = $match[0].Y } }
         }
     )
-    if ($anchors.Count -lt 3 -or -not ($anchors.Index -contains 2)) { return }
+    if ($anchors.Count -lt 3) { return }
     $first = $anchors[0]; $last = $anchors[-1]
     $step = ($last.X - $first.X) / ($last.Index - $first.Index)
     if ($step -lt 38 -or [math]::Abs($last.Y - $first.Y) -gt $step * 0.16) { return }
@@ -236,7 +279,8 @@ function Get-AuctionClueTableColumns {
             [math]::Abs($anchor.X - ($first.X + $step * ($anchor.Index - $first.Index))) -gt $step * 0.24) { return }
     }
     $meanHeader = $anchors | Where-Object Index -eq 2 | Select-Object -First 1
-    [pscustomobject]@{ HeaderY = $first.Y; CountX = $meanHeader.X - 2 * $step; Step = $step; Metrics = $headers.Metric }
+    $origin = if ($meanHeader) { $meanHeader.X - 2 * $step } else { $first.X - $first.Index * $step }
+    [pscustomobject]@{ HeaderY = $first.Y; CountX = $origin; Step = $step; Metrics = $headers.Metric }
 }
 
 function Read-AuctionClueTable {
@@ -246,7 +290,7 @@ function Read-AuctionClueTable {
     if ($null -eq $columns -or $null -eq $Bitmap) { return }
     $areaHeading = @($Lines + $MaskedLines | Where-Object {
         $_.Y -gt $columns.HeaderY + $columns.Step * 0.35 -and $_.X -lt $columns.CountX - $columns.Step * 0.25 -and
-        ($_.Text -replace '\s','') -match '^占[格相][数數該]$'
+        ($_.Text -replace '\s','') -match '^[占佔][格相袼][数數該薮]$'
     } | Sort-Object -Property Y | Select-Object -First 1)
     $rows = [Collections.Generic.List[object]]::new()
     for ($pass = 0; $pass -le 1; $pass++) {
@@ -315,9 +359,27 @@ function Select-AuctionClueFacts {
     }
 }
 
+function Join-AuctionClueRecordLines {
+    param([object[]]$Lines)
+    # Windows may split a colored word into a separate box or return it
+    # before the beginning of the same sentence. Keep separate rows apart.
+    $row = [Collections.Generic.List[object]]::new()
+    foreach ($line in ($Lines | Sort-Object Y,X)) {
+        if ($row.Count -and $line.Y -ge $row[0].Y + $row[0].Height * 0.6) {
+            ($row | Sort-Object X | ForEach-Object Text) -join ''
+            $row.Clear()
+        }
+        $row.Add($line)
+    }
+    if ($row.Count) { ($row | Sort-Object X | ForEach-Object Text) -join '' }
+}
+
 function Read-AuctionClueEvidence {
     param([object[]]$Lines = @(), [AllowEmptyString()][string]$Text = '',
         [ValidateSet('Auto','Record','Table')][string]$Mode = 'Auto', $Bitmap, [object[]]$MaskedLines = @())
+    if (-not $Text -and $Mode -eq 'Record' -and $Lines.Count -gt 1 -and $Lines[0].Height -gt 0) {
+        $Text = (Join-AuctionClueRecordLines $Lines) -join "`n"
+    }
     if (-not $Text) { $Text = ($Lines | ForEach-Object { if ($_ -is [string]) { $_ } else { $_.Text } }) -join "`n" }
     $rows = @(
         if ($Mode -ne 'Table') { Read-AuctionClueRecordText -Text $Text }
@@ -331,7 +393,7 @@ function Read-AuctionClueCapture {
         [ValidateSet('Auto','Record','Table')][string]$Mode = 'Auto')
     $reading = Read-AuctionBitmapText -Bitmap $Bitmap -Engine $Engine -Scale 3
     $enhanced = @()
-    if ($Mode -ne 'Record' -and (Get-AuctionClueTableColumns -Lines $reading.Lines)) {
+    if ($Mode -eq 'Table' -or ($Mode -eq 'Auto' -and (Get-AuctionClueTableColumns -Lines $reading.Lines))) {
         $mask = $Bitmap.Clone([Drawing.Rectangle]::new([Drawing.Point]::Empty, $Bitmap.Size), [Drawing.Imaging.PixelFormat]::Format32bppRgb)
         try {
             [AuctionTycoonCapture.ScreenTools]::ApplyBrightTextMask($mask, 205)

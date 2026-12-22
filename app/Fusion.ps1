@@ -21,14 +21,30 @@ function ConvertFrom-AuctionBoardNotes {
     }
 }
 
-function ConvertTo-AuctionPriceOptions {
-    param([object[]]$Entries)
-    $seen = [System.Collections.Generic.HashSet[string]]::new()
+function Get-AuctionOptionMap {
+    param([object[]]$Entries,[hashtable]$Groups)
+    $map = @{}
     foreach ($entry in $Entries) {
-        $cells = [int]$entry.Cells
-        $value = [int]$entry.Value
-        if ($seen.Add("$cells/$value")) { [AuctionTycoon.PriceOption]::new($cells, $value) }
+        $option = [AuctionTycoon.PriceOption]::new($entry.Cells, $entry.Value)
+        foreach ($id in 'All',"Category:$($entry.Category)","Quality:$($entry.Quality)","Area:$($entry.Cells)") {
+            if (-not $Groups.ContainsKey($id)) { continue }
+            if (-not $map.ContainsKey($id)) { $map[$id] = [Collections.Generic.List[AuctionTycoon.PriceOption]]::new() }
+            $map[$id].Add($option)
+        }
     }
+    $map
+}
+
+function Format-AuctionQuantityCandidates {
+    param([int[]]$Values)
+    if ($Values.Count -le 1) { return [string]$Values[0] }
+    if ($Values[-1]-$Values[0]+1 -eq $Values.Count) { return "$($Values[0])–$($Values[-1])" }
+    if ($Values.Count -le 8) { return ($Values -join '/') }
+    $stride=$Values[1]-$Values[0]
+    for ($i=2; $i -lt $Values.Count; $i++) {
+        if ($Values[$i]-$Values[$i-1] -ne $stride) { return "$($Values[0])–$($Values[-1])（$($Values.Count) 种）" }
+    }
+    "$($Values[0])/$($Values[1])/$($Values[2])/…/$($Values[-1])"
 }
 
 function Get-AuctionGroupRows {
@@ -60,12 +76,14 @@ function Limit-AuctionBoxChoices {
             $minTiles = if ($null -ne $tiles -and -not $tiles.Abbreviated) { $tiles.Value } else { 0 }
             $minValue = if ($null -ne $value) { $value.Value - $(if ($value.Abbreviated) {$value.Unit} else {0}) } else { 0 }
             if ($null -ne $count -and -not $count.Abbreviated -and $null -ne $itemMean) {
-                $maxValue = [math]::Min($maxValue, ($itemMean.Value+$itemMean.Unit)*$count.Value)
-                $minValue = [math]::Max($minValue, ($itemMean.Value-$itemMean.Unit)*$count.Value)
+                $errorMargin = Get-AuctionMeanTolerance $itemMean
+                $maxValue = [math]::Min([decimal]$maxValue, ($itemMean.Value+$errorMargin)*$count.Value)
+                $minValue = [math]::Max([decimal]$minValue, ($itemMean.Value-$errorMargin)*$count.Value)
             }
             if ($null -ne $tiles -and -not $tiles.Abbreviated -and $null -ne $tileMean) {
-                $maxValue = [math]::Min($maxValue, ($tileMean.Value+$tileMean.Unit)*$tiles.Value)
-                $minValue = [math]::Max($minValue, ($tileMean.Value-$tileMean.Unit)*$tiles.Value)
+                $errorMargin = Get-AuctionMeanTolerance $tileMean
+                $maxValue = [math]::Min([decimal]$maxValue, ($tileMean.Value+$errorMargin)*$tiles.Value)
+                $minValue = [math]::Max([decimal]$minValue, ($tileMean.Value-$errorMargin)*$tiles.Value)
             }
             if ($maxCount -eq 120 -and $maxTiles -eq 120 -and $maxValue -eq [int]::MaxValue) { continue }
             $names = @{}
@@ -139,6 +157,7 @@ function Get-AuctionBoardPackingResult {
     $q.AllowRotation = $true
     $q.TimeoutMs = 110
     $q.MaxNodes = 25000
+    $q.SampleLimit = 96
     $tiles = Get-AuctionExactWholeQuantity -Metric Tiles -Facts $Facts -Fields $Fields
     $count = Get-AuctionExactWholeQuantity -Metric Count -Facts $Facts -Fields $Fields
     if ($Items.Count -eq 0 -and $null -eq $tiles -and $null -eq $count) { return }
@@ -220,7 +239,15 @@ function Get-AuctionFusedEvidence {
     }
     $links = @{ ItemCount='Count'; TileCount='Tiles'; ItemMean='ItemMean'; TileMean='TileMean' }
     foreach ($key in $links.Keys) {
-        if ($Fields.ContainsKey($key) -and $Fields[$key]) { $groups.All[$links[$key]] = $Fields[$key] }
+        if (-not $Fields.ContainsKey($key) -or -not $Fields[$key]) { continue }
+        $metric = $links[$key]
+        if ($groups.All.ContainsKey($metric)) {
+            if ($metric -notin 'ItemMean','TileMean') { continue }
+            $prior = ConvertFrom-AuctionAmount ([string]$groups.All[$metric])
+            $next = ConvertFrom-AuctionAmount ([string]$Fields[$key])
+            if (-not $next -or ($prior -and $prior.Unit -le $next.Unit)) { continue }
+        }
+        $groups.All[$metric] = $Fields[$key]
     }
     foreach ($quality in 'C','B','A','S','Z') {
         $group = "Quality:$quality"
@@ -355,29 +382,41 @@ function Get-AuctionFusedEvidence {
     $hiddenCount = if ($null -ne $wholeCount) { [math]::Max(0,$wholeCount-$observed.Count) } else { $hiddenCells }
     if ($null -ne $Packing.Bounds) { $hiddenCount = [math]::Min($hiddenCount, $Packing.Bounds.UnknownItemMax) }
 
+    # Build all six categories, including those with no direct reading. Complete
+    # the other partitions only when a clue restricts one of their members.
+    $activePartitions = @(foreach ($partition in $partitions) {
+        $ids = @($partition.Keys | ForEach-Object { $partition.Group + ':' + $_ })
+        if ($partition.Group -ne 'Category' -and -not @($ids | Where-Object { $groups.ContainsKey($_) }).Count) { continue }
+        foreach ($id in $ids) {
+            if (-not $groups.ContainsKey($id)) { $groups[$id]=@{} }
+        }
+        $partition
+    })
+    $hiddenMap = Get-AuctionOptionMap $hiddenCatalog $groups
+    $shownMaps = @(foreach ($slot in $slots) { Get-AuctionOptionMap $slot.Entries $groups })
     $scopeResults = @{}
+    $labels = @{}
     $scopeIndexes = @{}
     $scopeQuestions = [System.Collections.Generic.List[AuctionTycoon.PriceQuestion]]::new()
     $discreteUnit = 50
     if (@($Catalog | Where-Object { [int]$_.Value % 50 -ne 0 }).Count -gt 0) { $discreteUnit=1 }
     foreach ($group in @('All') + @($groups.Keys | Where-Object { $_ -ne 'All' } | Sort-Object)) {
         $s = $groups[$group]
-        if ($group -ne 'All' -and $s.Keys.Count -eq 0) { continue }
         $type, $key = $group -split ':',2
         $label = switch ($type) { 'All' {'全箱'} 'Quality' {"${key}级"} 'Category' {$key} 'Area' {"${key}格物品"} }
-        $scopeCatalog = @(Get-AuctionGroupRows -Group $group -Catalog $hiddenCatalog)
+        $labels[$group] = $label
         $q = [AuctionTycoon.PriceQuestion]::new()
-        $q.Hidden = [AuctionTycoon.PriceOption[]]@(ConvertTo-AuctionPriceOptions -Entries $scopeCatalog)
+        if ($hiddenMap[$group]) { $q.Hidden = $hiddenMap[$group].ToArray() }
         $q.HiddenCells = $hiddenCells
         $q.HiddenCount = $hiddenCount
         $q.MaxCells = [math]::Max(0, $maxCells)
         $q.PriceStep = $discreteUnit
         $slotOptions = [System.Collections.Generic.List[AuctionTycoon.PriceOption[]]]::new()
-        foreach ($slot in $slots) {
-            $allowed = @(Get-AuctionGroupRows -Group $group -Catalog $slot.Entries)
-            $options = @(ConvertTo-AuctionPriceOptions -Entries $allowed)
-            if ($allowed.Count -ne $slot.Entries.Count) { $options += [AuctionTycoon.PriceOption]::new(0,0) }
-            $slotOptions.Add([AuctionTycoon.PriceOption[]]$options)
+        foreach ($map in $shownMaps) {
+            if (-not $map[$group]) { continue }
+            $choices = $map[$group]
+            if ($choices.Count -ne $map.All.Count) { $choices.Add([AuctionTycoon.PriceOption]::new(0,0)) }
+            $slotOptions.Add($choices.ToArray())
         }
         $q.Shown = $slotOptions.ToArray()
         foreach ($metric in $s.Keys) {
@@ -392,11 +431,30 @@ function Get-AuctionFusedEvidence {
                     $q.ValueLow = [int][math]::Min([int]::MaxValue,[math]::Max(0,[math]::Ceiling($amount.Value-$radius)))
                     $q.ValueHigh = [int][math]::Min([int]::MaxValue,[math]::Floor($amount.Value+$radius))
                 }
-                'ItemMean' { $q.ItemAverage=$amount.Value; $q.ItemUnit=$amount.Unit }
-                'TileMean' { $q.TileAverage=$amount.Value; $q.TileUnit=$amount.Unit }
+                'ItemMean' { $q.ItemAverage=$amount.Value; $q.ItemUnit=Get-AuctionMeanTolerance $amount }
+                'TileMean' { $q.TileAverage=$amount.Value; $q.TileUnit=Get-AuctionMeanTolerance $amount }
             }
         }
-        if ($group -eq 'All') { $q.ValueLow = [math]::Max($q.ValueLow,$MinimumValue) }
+        if ($group -eq 'All') {
+            $q.ValueLow = [math]::Max($q.ValueLow,$MinimumValue)
+            $q.MinCells = [math]::Max(1,[int]$visibleMin)
+            if ($Packing.Bounds) {
+                $q.MinCells = [math]::Max($q.MinCells,$Packing.Bounds.OccupiedMin)
+                $q.MinCount = $observed.Count + $Packing.Bounds.UnknownItemMin
+                $q.ValueLow = [math]::Max($q.ValueLow,[int]$Packing.Bounds.ValueMin)
+                $q.ValueHigh = [math]::Min($q.ValueHigh,[int]$Packing.Bounds.ValueMax)
+                if ($Packing.OccupiedCounts.Count) { $q.AllowedCells = $Packing.OccupiedCounts }
+                if ($Packing.BoundsByOccupied) {
+                    foreach ($cells in $q.AllowedCells) {
+                        $limit = $Packing.BoundsByOccupied[$cells]
+                        if ($limit) {
+                            $q.SetLayout($cells, $observed.Count+$limit.UnknownItemMin, $observed.Count+$limit.UnknownItemMax,
+                                $limit.ValueMin, $limit.ValueMax)
+                        }
+                    }
+                }
+            }
+        }
         $scopeIndexes[$group] = $scopeQuestions.Count
         $scopeQuestions.Add($q)
         $result = [AuctionTycoon.DiscretePrice]::Solve($q)
@@ -405,70 +463,48 @@ function Get-AuctionFusedEvidence {
             continue
         }
         $scopeResults[$group] = $result
-        $countNote = if ($result.Counts.Count -gt 8) { ' · 件数至少 {0}，至多 {1}' -f $result.Counts[0],$result.Counts[-1] }
-            elseif ($result.Counts.Count -gt 0) { ' · 可能件数 ' + ($result.Counts -join '/') }
-            else { '' }
-        $method = if ($result.Enumerated) { '组合枚举' } else { '范围约束' }
-        $summary.Add(('{0} · {1:N0} 至 {2:N0} · {3}{4}' -f $label,$result.Low,$result.High,$method,$countNote))
-        if ($result.Example) { $summary.Add("$label 价格组合示例 $($result.Example)") }
+        $q.Domain = $result
+    }
+    if ($warnings.Count -eq 0) {
+        $sets = [Collections.Generic.List[AuctionTycoon.PriceAnswer[]]]::new()
+        foreach ($partition in $activePartitions) {
+            $sets.Add([AuctionTycoon.PriceAnswer[]]@($partition.Keys | ForEach-Object { $scopeResults[$partition.Group + ':' + $_] }))
+        }
+        [AuctionTycoon.BoxConstraints]::Refine($scopeResults.All, $sets.ToArray())
+        if (-not $scopeResults.All.Feasible -or @($scopeResults.Values | Where-Object { -not $_.Feasible }).Count) {
+            $warnings.Add('全箱与分组的件数、格数和价格无法同时满足，请刷新线索')
+        }
     }
 
     $low = $scopeResults.All.Low
     $high = $scopeResults.All.High
-    if ($highest.Count -eq 1 -and $highest[0].Raw -in $rankList) {
-        $minimumTop = ($Catalog | Where-Object Quality -eq $highest[0].Raw | ForEach-Object { [int]$_.Value } | Measure-Object -Minimum).Minimum
-        $low = if ($null -eq $low) { $minimumTop } else { [math]::Max($low,$minimumTop) }
-    }
     if ($null -ne $Packing.Bounds) {
-        $low = if ($null -eq $low) { $Packing.Bounds.ValueMin } else { [math]::Max($low,$Packing.Bounds.ValueMin) }
-        $high = if ($null -eq $high) { $Packing.Bounds.ValueMax } else { [math]::Min($high,$Packing.Bounds.ValueMax) }
         $summary.Add(('布局 · 隐藏件数 {0} 至 {1} · 占格 {2} 至 {3}' -f $Packing.Bounds.UnknownItemMin,$Packing.Bounds.UnknownItemMax,$Packing.Bounds.OccupiedMin,$Packing.Bounds.OccupiedMax))
     }
     if ($null -ne $Packing) {
         if ($Packing.Status -in 'Infeasible','Invalid') { $warnings.Add('棋盘标记与总格数没有可行布局，请检查格位') }
         if ($Packing.Status -eq 'Limited') { $summary.Add('布局搜索到达时限，使用仍可证明的较宽范围') }
         if ($Packing.AssumptionApplied) { $summary.Add('布局采用行优先连续占格，空位留在尾部') }
-        if ($Packing.AssumptionRejected) { $summary.Add('尾部连续与现有格位冲突，已按允许内部空位重新计算') }
         if ($Packing.Profiles.Count -gt 0) {
             $profiles = @($Packing.Profiles | Where-Object MaxCount -gt 0 | ForEach-Object { "{0}×{1} {2}–{3}件" -f $_.Width,$_.Height,$_.MinCount,$_.MaxCount })
             if ($profiles.Count -gt 0) { $summary.Add('隐藏藏品的形状数量范围 · ' + ($profiles -join '、')) }
         }
-        if ($Packing.Examples.Count -gt 0) {
-            $example = $Packing.Examples[0]
+        $example = $Packing.Examples | Where-Object { $_.OccupiedCount -in $scopeResults.All.Tiles } | Select-Object -First 1
+        if ($example) {
             $placements = @($example.Placements | Where-Object IsUnknown | ForEach-Object { "R{0}C{1} {2}×{3}" -f $_.Row,$_.Column,$_.Width,$_.Height })
-            $summary.Add('布局示例 · ' + $example.OccupiedCount + ' 格 · 隐藏件格位 ' + $(if ($placements.Count -eq 0) { '无' } else { $placements -join '、' }))
+            $summary.Add('仅按轮廓排布的示例 · ' + $example.OccupiedCount + ' 格 · 隐藏件格位 ' + $(if ($placements.Count -eq 0) { '无' } else { $placements -join '、' }))
         }
     }
-    foreach ($partition in $partitions) {
-        $rows = @($partition.Keys | ForEach-Object { $scopeResults[$partition.Group + ':' + $_] } | Where-Object { $null -ne $_ })
-        if ($rows.Count -eq 0) { continue }
-        $groupMin = ($rows | Measure-Object -Property Low -Sum).Sum
-        $column = if ($partition.Group -eq 'Area') { 'Cells' } else { $partition.Group }
-        foreach ($slot in $slots) {
-            if ($slot.Entries.Count -eq 0) { continue }
-            $covered = @($slot.Entries | Where-Object { $scopeResults.ContainsKey($partition.Group + ':' + $_.$column) }).Count
-            if ($covered -eq 0) {
-                $groupMin += ($slot.Entries | ForEach-Object { [int]$_.Value } | Measure-Object -Minimum).Minimum
-            }
-        }
-        $low = if ($null -eq $low) { $groupMin } else { [math]::Max($low, $groupMin) }
-        if ($rows.Count -eq $partition.Keys.Count) {
-            $groupMax = ($rows | Measure-Object -Property High -Sum).Sum
-            $high = if ($null -eq $high) { $groupMax } else { [math]::Min($high, $groupMax) }
-        }
-    }
-    $exactMissing = if ($null -ne $wholeCount) { $wholeCount - $observed.Count }
-        elseif ($Packing.Bounds -and $Packing.Bounds.UnknownItemMin -eq $Packing.Bounds.UnknownItemMax) { $Packing.Bounds.UnknownItemMin }
-        else { -1 }
+    $maxMissing = if ($scopeResults.All.Feasible) { $scopeResults.All.Counts[-1] - $observed.Count } else { -1 }
     $variable = @($slots | Where-Object { $_.Entries.Count -gt 1 }).Count
-    if ($warnings.Count -eq 0 -and $null -ne $low -and $null -ne $high -and $exactMissing -ge 0 -and $exactMissing -le 3 -and $variable -le 8) {
+    if ($warnings.Count -eq 0 -and $null -ne $low -and $null -ne $high -and $maxMissing -ge 0 -and $maxMissing -le 3 -and $variable -le 8) {
         $choices = [System.Collections.Generic.List[AuctionTycoon.JointChoice[]]]::new()
         $cache = @{}
         foreach ($slot in $slots) {
             $choices.Add([AuctionTycoon.JointChoice[]]@($slot.Entries | ForEach-Object { Get-AuctionJointChoice $_ $scopeIndexes $cache }))
         }
-        $extras = if ($exactMissing -gt 0) { @($hiddenCatalog | ForEach-Object { Get-AuctionJointChoice $_ $scopeIndexes $cache }) } else { @() }
-        $search = [AuctionTycoon.JointPrice]::new($choices.ToArray(),[AuctionTycoon.JointChoice[]]@($extras),$scopeQuestions.ToArray(),$exactMissing,$low,$high)
+        $extras = if ($maxMissing -gt 0) { @($hiddenCatalog | ForEach-Object { Get-AuctionJointChoice $_ $scopeIndexes $cache }) } else { @() }
+        $search = [AuctionTycoon.JointPrice]::new($choices.ToArray(),[AuctionTycoon.JointChoice[]]@($extras),$scopeQuestions.ToArray(),$maxMissing,$low,$high)
         $joint = $search.Solve()
         if ($joint.Complete) {
             if ($joint.High -lt 0) { $warnings.Add('所有分组合在一起后，没有同时满足件数、占格与价格的组合') }
@@ -485,13 +521,53 @@ function Get-AuctionFusedEvidence {
         }
     }
     if ($null -ne $low -and $null -ne $high -and $low -gt $high) { $warnings.Add('分组、布局和全箱价格的上下界无交集') }
+    $inferred = @(if ($warnings.Count -eq 0) {
+        foreach ($group in $scopeIndexes.Keys | Sort-Object { if ($_ -eq 'All') { '0' } elseif ($_ -like 'Category:*') { '1'+$_ } else { '2'+$_ } }) {
+            $result = $scopeResults[$group]
+            $question = $scopeQuestions[$scopeIndexes[$group]]
+            if ($result.Counts.Count -eq 1) { $question.Count=$result.Counts[0] }
+            if ($result.Tiles.Count -eq 1) { $question.Cells=$result.Tiles[0] }
+            $question.MinCount=$result.Counts[0]
+            $question.MinCells=$result.Tiles[0]
+            $question.MaxCells=$result.Tiles[-1]
+            if ($group -notlike 'Category:*' -and $group -ne 'All' -and -not $groups[$group].Keys.Count) { continue }
+            $line = '{0} · {1} 件 · {2} 格' -f $labels[$group],(Format-AuctionQuantityCandidates $result.Counts),(Format-AuctionQuantityCandidates $result.Tiles)
+            if ($group -eq 'All' -or $groups[$group].Keys.Count -or $result.Low -eq $result.High) {
+                $line += if ($result.Low -eq $result.High) { ' · 价值 {0:N0}' -f $result.Low } else { ' · 价值 {0:N0}–{1:N0}' -f $result.Low,$result.High }
+            }
+            $line
+            if ($question.ItemUnit -gt 0 -or $question.TileUnit -gt 0) {
+                $means = @(if ($question.ItemUnit -gt 0) { "每件 $($question.ItemAverage)" }
+                    if ($question.TileUnit -gt 0) { "每格 $($question.TileAverage)" })
+                $method = if ($result.Enumerated) { '已核对图鉴价格组合' } else { '按图鉴价格间隔筛选，保留未排除的组合' }
+                $summary.Add(('{0} · {1} · {2}' -f $labels[$group],($means -join '、'),$method))
+                if ($group -eq 'All' -and $result.Low -lt $result.High) {
+                    $byTile = $question.TileUnit -gt 0
+                    $denominators = if ($byTile) { $result.Tiles } else { $result.Counts }
+                    if ($denominators.Count -in 2..6) {
+                        $column = if ($byTile) { 'Cells' } else { 'Count' }
+                        $unit = if ($byTile) { '格' } else { '件' }
+                        foreach ($n in $denominators) {
+                            $options = @($result.Bands | Where-Object $column -eq $n)
+                            $min = ($options | Measure-Object Low -Minimum).Minimum
+                            $max = ($options | Measure-Object High -Maximum).Maximum
+                            if ($min -eq $max) { '    {0} {1} → {2:N0}' -f $n,$unit,$min }
+                            else { '    {0} {1} → {2:N0}–{3:N0}' -f $n,$unit,$min,$max }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    if ($warnings.Count -gt 0) { $low=$null; $high=$null }
     [pscustomobject]@{
+        Quantities=$inferred
         Low=$low; High=$high; Warnings=$warnings.ToArray(); Summary=$summary.ToArray()
         FactCount=$Facts.Count; VisibleCount=$observed.Count; ScopeResults=$scopeResults
-        ScenarioInputs=$(if ($IncludeScenarioInputs) {
+        ScenarioInputs=$(if ($IncludeScenarioInputs -and $warnings.Count -eq 0) {
             [pscustomobject]@{ Slots=$slots.ToArray(); Hidden=$hiddenCatalog; ScopeIndexes=$scopeIndexes; ScopeQuestions=$scopeQuestions.ToArray()
-                MinimumTiles=$(if ($null -ne $wholeCells) { $wholeCells } elseif ($Packing.Bounds) { $Packing.Bounds.OccupiedMin } else { $visibleMin })
-                MaximumTiles=$maxCells; TailPossible=(-not $Packing.AssumptionRejected); ShapeIndex=$shapeIndex }
+                Layouts=$(if ($Packing.Status -eq 'Exact' -and $slots.Count -gt 0) { $Packing.Examples })
+                MinimumTiles=$scopeResults.All.Tiles[0]; MaximumTiles=$scopeResults.All.Tiles[-1]; TailPossible=$true; ShapeIndex=$shapeIndex }
         })
     }
 }

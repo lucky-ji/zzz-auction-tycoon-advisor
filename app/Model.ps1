@@ -19,6 +19,14 @@ function ConvertFrom-AuctionAmount {
     } catch [OverflowException] { return $null }
 }
 
+function Get-AuctionMeanTolerance {
+    param($Amount)
+    # Records and revealed cards omit trailing zeroes. Leave a full last
+    # digit for abbreviated table values, which may have been truncated.
+    if ($Amount.Abbreviated) { return $Amount.Unit }
+    [math]::Min([decimal]0.01, [decimal]$Amount.Unit) / 2
+}
+
 function Read-AuctionScreenFields {
     param([AllowEmptyString()][string]$Text)
     $lines = @($Text.Normalize([Text.NormalizationForm]::FormKC) -split '\r?\n' | ForEach-Object {
@@ -39,7 +47,7 @@ function Read-AuctionScreenFields {
         ItemCount = '(?:盲盒|盒玩)(?:内|內|中)?(?:共有|共包含|总件数|藏品总数|藏品数量)|(?:全部|所有|本场|本箱)藏品(?:的)?(?:总件数|总数量|总数|数量)'
         TileCount = '(?:全部|所有|本场|本箱|盲盒内)(?:物品|藏品)(?:的)?(?:(?:总共|共|合计)?(?:占用|占据|占)(?:了)?|总占格(?:数)?|总占用格数)'
         ItemMean = '(?:(?:盲盒(?:内|中)?|本场|本箱)(?:全部|所有)?(?:物品|藏品)(?:的)?(?:平均(?:单件)?价值|单件平均价值|平均单价)|(?:全部|所有)(?:物品|藏品)的平均单件价值(?=为|為))'
-        TileMean = '(?:全部|所有|本场|本箱)(?:物品|藏品)(?:的)?(?:每格|占格|每占用一格)(?:的)?(?:平均价值|平均估值|均价)|(?:全部|所有)(?:已占用|占用)格(?:子)?(?:的)?平均价值'
+        TileMean = '(?:全部|所有|本场|本箱)(?:物品|藏品)(?:的|,其)?(?:(?:每格|占格|每占用一格)(?:的)?(?:平均价值|平均估值|均价)|平均(?:单格|每格)(?:价值|估值|单价))|(?:全部|所有)(?:已占用|占用)格(?:子)?(?:的)?平均价值'
         SpentShown = '本局投入'
         LotValue = '盲盒(?:总)?价值|盒玩價值|盲盒实际价值'
         WinnerCost = '获拍者花费|得標者花費'

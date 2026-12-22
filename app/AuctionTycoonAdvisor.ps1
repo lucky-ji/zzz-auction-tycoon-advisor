@@ -283,7 +283,13 @@ function Format-AdvisorEvidence {
             '本局已确认的游戏参考下限 {0}' -f (Format-AdvisorNumber $Snapshot.ReferenceFloor)
         }
         if (-not $Snapshot.AwaitingFloor -and $null -ne $Snapshot.BoundLow -and $null -ne $Snapshot.BoundHigh) {
-            '线索与布局的可行约束 {0}–{1}' -f (Format-AdvisorNumber $Snapshot.BoundLow),(Format-AdvisorNumber $Snapshot.BoundHigh)
+            '线索与布局推算的上下限 {0}–{1}' -f (Format-AdvisorNumber $Snapshot.BoundLow),(Format-AdvisorNumber $Snapshot.BoundHigh)
+        }
+        if ($Snapshot.Quantities) {
+            ''
+            '件数与占格推算（斜线分隔候选值）'
+            $Snapshot.Quantities
+            ''
         }
         if ($Snapshot.Method) { "$($Snapshot.Method) · $($Snapshot.NumCompatible) 个联合样本" }
         if ($Snapshot.RoomPrior) { "$($Snapshot.RoomPrior.Name) · $($Snapshot.RoomPrior.Basis)" }
@@ -296,10 +302,11 @@ function Format-AdvisorEvidence {
         $scope = switch ($fact.Scope) {
             'All' {'全箱'} 'Quality' {"$($fact.Key)级"} 'Area' {"$($fact.Key) 格藏品"} default {$fact.Key}
         }
-        $source = switch ($fact.Source) { Record {'记录'} Table {'表格'} default {$fact.Source} }
+        $source = switch ($fact.Source) { Record {'记录'} Table {'表格'} Card {'已揭晓线索卡'} default {$fact.Source} }
         "$scope · $($labels[$fact.Metric]) $($fact.Raw) · $source"
     }
     $pieces = foreach ($piece in $Snapshot.Board) {
+        if ($piece.Kind -in '有','空') { "$($piece.Id) · $($piece.Kind)"; continue }
         $size = if ($piece.IsAnchor) { '虚线锚点 · 尺寸未知' }
             elseif ($piece.Width -gt 0 -and $piece.Height -gt 0) { "实线轮廓 $($piece.Width)×$($piece.Height)" } else { '轮廓待揭晓' }
         @($piece.Id,$piece.Quality,$piece.Category,$size | Where-Object { $_ }) -join ' · '
@@ -1261,6 +1268,8 @@ function Render-AuctionSnapshot {
         '查看对局统计可核对本局收益与估值'
     } elseif ($Snapshot.AwaitingFloor) {
         '估值和出价建议将在确认读数后更新'
+    } elseif ($null -ne $Snapshot.BoundLow -and $Snapshot.BoundLow -eq $Snapshot.BoundHigh) {
+        '按当前线索推得箱值 {0}' -f (Format-AdvisorNumber $Snapshot.BoundLow)
     } elseif ($Snapshot.Estimate) {
         '模型中位 {0}   ·   中间 80% 情景 {1}–{2}' -f (Format-AdvisorNumber $Snapshot.Estimate.Median),
             (Format-AdvisorNumber $Snapshot.Estimate.Low),(Format-AdvisorNumber $Snapshot.Estimate.High)

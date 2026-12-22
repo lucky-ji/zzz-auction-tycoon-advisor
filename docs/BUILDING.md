@@ -28,6 +28,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build-Portable.ps1 -Ou
 
 ## 本机运行与检查
 
+可以先运行以下回归测试。测试使用仓库内的图鉴和模拟读数，无需打开游戏或安装 OCR 语言包。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Layout.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Valuation.Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Ocr.Tests.ps1
+```
+
 从源码运行时，可在仓库根目录双击 `Start-Advisor.cmd`。首次需要补装系统 OCR，可运行根目录的 `Deploy-Advisor.cmd`。安装步骤说明见 [使用指南](使用指南.md)。
 
 构建后可用单文件版本运行自检。已安装简体中文 OCR 时执行下列命令，成功时退出码为 `0`，日志显示 `automatic smoke test passed`。

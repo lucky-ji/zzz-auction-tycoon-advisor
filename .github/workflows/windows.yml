@@ -19,7 +19,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $scripts = Get-ChildItem -Path ., app -Filter '*.ps1' -File
+          $scripts = Get-ChildItem -Path ., app, tests -Filter '*.ps1' -File
           foreach ($script in $scripts) {
               $tokens = $null
               $errors = $null
@@ -27,6 +27,12 @@ jobs:
               if ($errors) { throw ($errors | Out-String) }
           }
           Add-Type -Path @('app\DiscretePrice.cs', 'app\BoardPacking.cs', 'app\ScenarioSearch.cs')
+      - name: Check layout, pricing and clue recognition
+        shell: powershell
+        run: |
+          .\tests\Valuation.Tests.ps1
+          .\tests\Layout.Tests.ps1
+          .\tests\Ocr.Tests.ps1
       - name: Build portable executable
         shell: powershell
         run: .\Build-Portable.ps1

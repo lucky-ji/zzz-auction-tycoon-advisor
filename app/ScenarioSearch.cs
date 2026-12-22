@@ -26,6 +26,7 @@ namespace AuctionTycoon
     {
         public ScenarioAnchor[] Anchors;
         public ScenarioPiece[] Hidden;
+        public AuctionTycoonAdvisor.BoardLayout[] Layouts;
         public PriceQuestion[] Rules;
         public int[][] AllowedCounts;
         public string[] GroupNames;
@@ -54,7 +55,6 @@ namespace AuctionTycoon
     public sealed class ScenarioBatch
     {
         public ValueScenario[] Scenarios { get; set; }
-        public ValueScenario[] ApproximateScenarios { get; set; }
         public int Attempts { get; set; }
         public int CompatibleSamples { get; set; }
         public string Method { get; set; }
@@ -78,14 +78,18 @@ namespace AuctionTycoon
         private readonly int[] values;
         private readonly int minTile;
         private readonly int maxTile;
-        private readonly int totalCount;
+        private int totalCount;
+        private readonly Dictionary<int, int[]> countsByCells;
+        private readonly int[] tileGoals;
         private readonly int[] limits;
         private readonly int[] maximumCounts;
         private readonly int[] minimumCounts;
         private readonly int[] countPartitions;
         private readonly int maxPieceCells;
+        private readonly int[] pricedGroups;
         private readonly int[] partitionDeficits = new int[3];
         private readonly List<Slot> placed = new List<Slot>();
+        private readonly List<ScenarioPiece[][]> layouts = new List<ScenarioPiece[][]>();
 
         public ScenarioSearch(ScenarioRequest request)
         {
@@ -101,6 +105,13 @@ namespace AuctionTycoon
             totalCount = request.Rules[0].Count;
             minTile = Math.Max(Math.Max(1, request.MinTiles), totalCount);
             maxTile = Math.Min(used.Length, request.MaxTiles);
+            var domain = input.Rules[0].Domain;
+            if (domain != null)
+            {
+                countsByCells = domain.Bands.GroupBy(b => b.Cells).ToDictionary(g => g.Key,
+                    g => g.Select(b => b.Count).Distinct().OrderBy(n => n).ToArray());
+                tileGoals = domain.Tiles.Where(t => t >= minTile && t <= maxTile).ToArray();
+            }
             limits = request.Rules.Select(UpperValue).ToArray();
             maximumCounts = request.Rules.Select((rule, index) =>
                 request.AllowedCounts[index].Length > 0 ? request.AllowedCounts[index].Max() :
@@ -111,6 +122,44 @@ namespace AuctionTycoon
             countPartitions = request.GroupNames.Select(GroupPartition).ToArray();
             maxPieceCells = request.Hidden.Concat(anchors.SelectMany(anchor => anchor.Options))
                 .Select(piece => piece.Cells).DefaultIfEmpty(1).Max();
+            pricedGroups = Enumerable.Range(1, counts.Length - 1).Where(g =>
+                input.Rules[g].Domain != null && countPartitions[g] > 0 &&
+                (input.Rules[g].ItemUnit > 0 || input.Rules[g].TileUnit > 0))
+                .OrderByDescending(g => countPartitions[g]).ToArray();
+            if (request.Layouts != null) PrepareLayouts(request.Layouts);
+        }
+
+        private void PrepareLayouts(AuctionTycoonAdvisor.BoardLayout[] examples)
+        {
+            var observed = anchors.ToDictionary(a => a.Row * input.Columns + a.Column,
+                a => a.Options.GroupBy(o => o.Width * 16 + o.Height).ToDictionary(g => g.Key, g => g.ToArray()));
+            foreach (var layout in examples)
+            {
+                int[] allowed;
+                if (countsByCells == null || !countsByCells.TryGetValue(layout.OccupiedCount, out allowed) ||
+                    !allowed.Contains(layout.Placements.Length)) continue;
+                var choices = new List<ScenarioPiece[]>();
+                foreach (var item in layout.Placements)
+                {
+                    int position = (item.Row - 1) * input.Columns + item.Column - 1;
+                    Dictionary<int, ScenarioPiece[]> pool = byShape;
+                    if (!item.IsUnknown && !observed.TryGetValue(position, out pool)) break;
+                    ScenarioPiece[] options;
+                    if (!pool.TryGetValue(item.Width * 16 + item.Height, out options)) break;
+                    choices.Add(options);
+                }
+                if (choices.Count != layout.Placements.Length || choices.Count == 0) continue;
+                // A layout fixes all item-size counts. Reject it before sampling
+                // individual catalog entries if a known mean forbids that count.
+                bool valid = true;
+                for (int g = 1; g < input.Rules.Length; g++)
+                {
+                    if (countPartitions[g] != 2 || input.AllowedCounts[g].Length == 0) continue;
+                    int n = choices.Count(c => c[0].Groups.Contains(g));
+                    if (!input.AllowedCounts[g].Contains(n)) { valid = false; break; }
+                }
+                if (valid) layouts.Add(choices.OrderBy(c => c.Length).ToArray());
+            }
         }
 
         private static int GroupPartition(string name)
@@ -122,7 +171,7 @@ namespace AuctionTycoon
 
         private static int UpperValue(PriceQuestion rule)
         {
-            decimal high = rule.ValueHigh;
+            decimal high = rule.Domain == null ? rule.ValueHigh : Math.Min(rule.ValueHigh, rule.Domain.High);
             if (rule.ItemUnit > 0 && rule.Count >= 0)
                 high = Math.Min(high, (rule.ItemAverage + rule.ItemUnit) * rule.Count);
             if (rule.TileUnit > 0 && rule.Cells >= 0)
@@ -154,35 +203,19 @@ namespace AuctionTycoon
         public ScenarioBatch Run()
         {
             var sample = new List<ValueScenario>();
-            var nearby = new List<KeyValuePair<double, ValueScenario>>();
             var clock = Stopwatch.StartNew();
             int attempts = 0;
             while (attempts < 760 && minTile <= maxTile && sample.Count < 110 &&
                 (attempts < 2 || clock.ElapsedMilliseconds < input.BudgetMs))
             {
                 attempts++;
-                bool spatial = anchors.Length > 0;
-                if (!Generate(spatial))
-                    continue;
-                if (Distance() > 0 && !Repair())
-                {
-                    double error = ApproximatePriceError();
-                    if (error <= 1)
-                    {
-                        var scenario = MakeScenario(false);
-                        scenario.Weight /= Math.Pow(1 + error, 2);
-                        nearby.Add(new KeyValuePair<double, ValueScenario>(error, scenario));
-                        if (nearby.Count > 35)
-                            nearby.RemoveAt(nearby.FindIndex(p => p.Key == nearby.Max(x => x.Key)));
-                    }
-                    continue;
-                }
-                sample.Add(MakeScenario(true));
+                if (!Generate(input.PackedTail || anchors.Length > 0, attempts)) continue;
+                if (Distance() > 0 && !Repair()) continue;
+                sample.Add(MakeScenario());
             }
             return new ScenarioBatch
             {
                 Scenarios = sample.ToArray(),
-                ApproximateScenarios = nearby.Select(p => p.Value).ToArray(),
                 Attempts = attempts,
                 CompatibleSamples = sample.Count,
                 Method = anchors.Length > 0 ?
@@ -191,7 +224,7 @@ namespace AuctionTycoon
             };
         }
 
-        private bool Generate(bool spatial)
+        private bool Generate(bool spatial, int attempt)
         {
             Array.Clear(used, 0, used.Length);
             Array.Clear(values, 0, values.Length);
@@ -199,13 +232,43 @@ namespace AuctionTycoon
             Array.Clear(tiles, 0, tiles.Length);
             placed.Clear();
 
+            // Reuse proven packings. Keep independent draws to cover layouts
+            // that did not fit in the board solver's sample.
+            if (layouts.Count > 0 && attempt % 4 != 0)
+            {
+                var layout = layouts[rng.Next(layouts.Count)];
+                totalCount = layout.Length;
+                int area = layout.Sum(options => options[0].Cells);
+                foreach (var options in layout)
+                {
+                    var piece = Choose(options, 0, 0, area, area, false);
+                    if (piece == null) return false;
+                    Apply(piece, 1);
+                    placed.Add(new Slot { Piece = piece, Replacements = options });
+                }
+                return true;
+            }
+
             int tail = minTile;
             if (spatial && input.PackedTail)
                 foreach (var anchor in anchors)
                     tail = Math.Max(tail, anchor.Row * input.Columns + anchor.Column + 1);
             if (tail > maxTile)
                 return false;
-            int tileGoal = tail == maxTile ? tail : rng.Next(tail, maxTile + 1);
+            totalCount = input.Rules[0].Count;
+            int tileGoal;
+            if (tileGoals == null)
+                tileGoal = tail == maxTile ? tail : rng.Next(tail, maxTile + 1);
+            else
+            {
+                if (tileGoals.Length == 0) return false;
+                tileGoal = tileGoals[rng.Next(tileGoals.Length)];
+                if (tileGoal < tail) return false;
+                var possible = countsByCells[tileGoal];
+                // If means select only a few counts, target those directly.
+                if (possible.Length <= 8 || possible.Length != possible.Last() - possible[0] + 1)
+                    totalCount = possible[rng.Next(possible.Length)];
+            }
             int maxPosition = input.PackedTail && spatial ? tileGoal : used.Length;
 
             foreach (var anchor in anchors)
@@ -303,7 +366,7 @@ namespace AuctionTycoon
                 {
                     var rule = input.Rules[g];
                     if (counts[g] >= maximumCounts[g] ||
-                        (rule.Cells >= 0 && tiles[g] + piece.Cells > rule.Cells) || values[g] + piece.Value > limits[g])
+                        tiles[g] + piece.Cells > (rule.Cells >= 0 ? rule.Cells : rule.MaxCells) || values[g] + piece.Value > limits[g])
                     {
                         score = 0;
                         break;
@@ -402,6 +465,8 @@ namespace AuctionTycoon
                     error += CountDistance(input.AllowedCounts[g], counts[g]) * 1.2;
                 if (q.MinCount > counts[g]) error += (q.MinCount - counts[g]) * 2;
                 if (q.Cells >= 0) error += Math.Abs(q.Cells - tiles[g]) * 0.5;
+                else if (tiles[g] < q.MinCells) error += (q.MinCells - tiles[g]) * 0.5;
+                else if (tiles[g] > q.MaxCells) error += (tiles[g] - q.MaxCells) * 0.5;
                 error += PriceDistance(values[g], q.ValueLow, q.ValueHigh);
                 if (q.ItemUnit > 0)
                     error += counts[g] == 0 ? 3 : PriceDistance(values[g],
@@ -410,37 +475,123 @@ namespace AuctionTycoon
                     error += tiles[g] == 0 ? 3 : PriceDistance(values[g],
                         (q.TileAverage - q.TileUnit) * tiles[g], (q.TileAverage + q.TileUnit) * tiles[g]);
             }
-            return error;
-        }
-
-        private double ApproximatePriceError()
-        {
-            if (values[0] < input.MinValue || values[0] > input.MaxValue) return Double.PositiveInfinity;
-            double error = 0;
-            for (int g = 0; g < input.Rules.Length; g++)
+            if (error == 0)
             {
-                PriceQuestion q = input.Rules[g];
-                if (counts[g] < minimumCounts[g] || (q.Count >= 0 && counts[g] != q.Count) ||
-                    (input.AllowedCounts[g].Length > 0 && CountDistance(input.AllowedCounts[g], counts[g]) != 0) ||
-                    (q.Cells >= 0 && tiles[g] != q.Cells) || values[g] < q.ValueLow || values[g] > q.ValueHigh ||
-                    (q.ItemUnit > 0 && counts[g] == 0) || (q.TileUnit > 0 && tiles[g] == 0))
-                    return Double.PositiveInfinity;
-                if (q.ItemUnit > 0) error += RelativeMeanError(values[g], counts[g], q.ItemAverage, q.ItemUnit);
-                if (q.TileUnit > 0) error += RelativeMeanError(values[g], tiles[g], q.TileAverage, q.TileUnit);
-                if (error > 1) return Double.PositiveInfinity;
+                for (int g = 0; g < input.Rules.Length; g++)
+                {
+                    var domain = input.Rules[g].Domain;
+                    if (domain != null && !domain.Allows(counts[g], tiles[g], values[g])) return 1;
+                }
             }
             return error;
         }
 
-        private static double RelativeMeanError(int value, int quantity, decimal mean, decimal unit)
+        private sealed class GroupSlot
         {
-            decimal difference = Math.Max(0, Math.Abs(value - mean * quantity) - unit * quantity);
-            return (double)(difference / Math.Max(50, Math.Abs(mean * quantity) * 0.03m));
+            public Slot Slot;
+            public ScenarioPiece Outside;
+            public ScenarioPiece[] Inside;
+            public ScenarioPiece Pick;
+        }
+
+        // Fit tightly priced groups before random local repairs. A 6-item
+        // category mean can require changing more than two prices together.
+        // Preserve sizes, quality quotas and already satisfied mean groups.
+        private void FitGroup(int group, bool[] locked)
+        {
+            var domain = input.Rules[group].Domain;
+            if (domain.Allows(counts[group], tiles[group], values[group])) return;
+            bool fixedSize = countPartitions[group] == 2;
+            int target = fixedSize ? counts[group] : rng.Next(3) == 0 ? domain.Counts[0] :
+                domain.Counts.OrderBy(n => Math.Abs(n - counts[group])).First();
+            if (target <= 0 || target > 16 || !domain.Counts.Contains(target)) return;
+            var prices = domain.Bands.Where(b => b.Count == target);
+            int low = prices.Min(b => b.Low), high = prices.Max(b => b.High);
+            var slots = new List<GroupSlot>();
+            foreach (var slot in placed)
+            {
+                var current = slot.Piece;
+                bool member = current.Groups.Contains(group);
+                if (!member && fixedSize) continue;
+                var choices = new Dictionary<int, ScenarioPiece>();
+                var outside = member ? null : current;
+                bool frozen = current.Groups.Any(g => locked[g]);
+                if (member && current.Value <= high) choices[current.Value] = current;
+                if (!frozen)
+                {
+                    int offset = rng.Next(slot.Replacements.Length);
+                    for (int i = 0; i < slot.Replacements.Length; i++)
+                    {
+                        var p = slot.Replacements[(i + offset) % slot.Replacements.Length];
+                        if (p.Groups[1] != current.Groups[1] || p.Groups.Any(g => locked[g])) continue;
+                        if (!p.Groups.Contains(group))
+                        {
+                            if (outside == null) outside = p;
+                        }
+                        else if (p.Value <= high && !choices.ContainsKey(p.Value)) choices.Add(p.Value, p);
+                    }
+                }
+                if (choices.Count == 0 && outside == null) return;
+                if (member || choices.Count > 0)
+                    slots.Add(new GroupSlot { Slot=slot, Inside=choices.Values.ToArray(), Outside=outside });
+            }
+            slots = slots.OrderBy(s => s.Outside != null).ThenBy(s => s.Inside.Length).ThenBy(s => rng.Next()).ToList();
+            if (slots.Count < target) return;
+            // Minimum cost of filling the remaining quota with these specific slots.
+            const int unavailable = 1000000000;
+            var suffix = new int[slots.Count + 1, target + 1];
+            for (int n = 1; n <= target; n++) suffix[slots.Count, n] = unavailable;
+            for (int i = slots.Count - 1; i >= 0; i--)
+            {
+                int cheapest = slots[i].Inside.Select(p => p.Value).DefaultIfEmpty(unavailable).Min();
+                for (int n = 0; n <= target; n++)
+                    suffix[i, n] = Math.Min(slots[i].Outside == null ? unavailable : suffix[i + 1, n],
+                        n == 0 ? unavailable : cheapest + suffix[i + 1, n - 1]);
+            }
+            int budget = 9000;
+            if (!FillGroup(slots, suffix, 0, target, 0, 0, low, high, domain, new HashSet<long>(), ref budget)) return;
+            foreach (var slot in slots)
+            {
+                Apply(slot.Slot.Piece, -1);
+                slot.Slot.Piece = slot.Pick;
+                Apply(slot.Pick, 1);
+            }
+        }
+
+        private static bool FillGroup(List<GroupSlot> slots, int[,] suffix, int index, int need,
+            int cells, int sum, int low, int high, PriceAnswer domain, HashSet<long> visited, ref int budget)
+        {
+            if (sum + suffix[index, need] > high || --budget < 0) return false;
+            if (index == slots.Count)
+                return need == 0 && sum >= low && domain.Allows(suffix.GetLength(1) - 1, cells, sum);
+            long state = ((long)((index * 17 + need) * 121 + cells) << 32) + sum;
+            if (!visited.Add(state)) return false;
+            var slot = slots[index];
+            if (need > 0)
+            foreach (var item in slot.Inside)
+            {
+                if (budget < 0) return false;
+                slot.Pick = item;
+                if (FillGroup(slots, suffix, index + 1, need - 1, cells + item.Cells, sum + item.Value,
+                    low, high, domain, visited, ref budget)) return true;
+            }
+            slot.Pick = slot.Outside;
+            return slot.Outside != null && FillGroup(slots, suffix, index + 1, need, cells, sum, low, high, domain, visited, ref budget);
         }
 
         private bool Repair()
         {
+            if (pricedGroups.Length > 0)
+            {
+                var locked = new bool[counts.Length];
+                foreach (int g in pricedGroups)
+                {
+                    FitGroup(g, locked);
+                    locked[g] = input.Rules[g].Domain.Allows(counts[g], tiles[g], values[g]);
+                }
+            }
             double best = Distance();
+            if (best == 0) return true;
             for (int i = 0; i < 135 && placed.Count > 0; i++)
             {
                 var slot = placed[rng.Next(placed.Count)];
@@ -498,7 +649,7 @@ namespace AuctionTycoon
                 {
                     foreach (var substitute in slot.Replacements)
                     {
-                        if (!substitute.Groups.SequenceEqual(slot.Piece.Groups))
+                        if (!substitute.Groups.Contains(g))
                             continue;
                         int delta = substitute.Value - slot.Piece.Value;
                         if (delta == 0)
@@ -560,42 +711,38 @@ namespace AuctionTycoon
             return false;
         }
 
-        private ValueScenario MakeScenario(bool includeSignals)
+        private ValueScenario MakeScenario()
         {
-            Dictionary<string, double> signals = null;
-            if (includeSignals)
+            var signals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            int highestQuality = -1;
+            for (int i = 0; i < input.GroupNames.Length; i++)
             {
-                signals = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-                int highestQuality = -1;
-                for (int i = 0; i < input.GroupNames.Length; i++)
-                {
-                    string scope = input.GroupNames[i];
-                    signals[scope + "|Count"] = counts[i];
-                    signals[scope + "|Tiles"] = tiles[i];
-                    signals[scope + "|Value"] = values[i];
-                    if (counts[i] > 0) signals[scope + "|ItemMean"] = Math.Round((double)values[i] / counts[i], 2);
-                    if (tiles[i] > 0) signals[scope + "|TileMean"] = Math.Round((double)values[i] / tiles[i], 2);
-                    if (counts[i] > 0 && countPartitions[i] == 0)
-                        highestQuality = Math.Max(highestQuality, "CBASZ".IndexOf(scope[scope.Length - 1]));
-                }
-                if (highestQuality >= 0) signals["All||HighestQuality"] = highestQuality;
-
-                int maximumArea = 0;
-                int largestValue = 0;
-                bool uniqueValue = false;
-                foreach (var slot in placed)
-                {
-                    if (slot.Piece.Cells > maximumArea)
-                    {
-                        maximumArea = slot.Piece.Cells;
-                        largestValue = slot.Piece.Value;
-                        uniqueValue = true;
-                    }
-                    else if (slot.Piece.Cells == maximumArea && slot.Piece.Value != largestValue) uniqueValue = false;
-                }
-                // A tie with different prices cannot determine which item the clue will show.
-                if (uniqueValue) signals["Largest||Value"] = largestValue;
+                string scope = input.GroupNames[i];
+                signals[scope + "|Count"] = counts[i];
+                signals[scope + "|Tiles"] = tiles[i];
+                signals[scope + "|Value"] = values[i];
+                if (counts[i] > 0) signals[scope + "|ItemMean"] = Math.Round((double)values[i] / counts[i], 2);
+                if (tiles[i] > 0) signals[scope + "|TileMean"] = Math.Round((double)values[i] / tiles[i], 2);
+                if (counts[i] > 0 && countPartitions[i] == 0)
+                    highestQuality = Math.Max(highestQuality, "CBASZ".IndexOf(scope[scope.Length - 1]));
             }
+            if (highestQuality >= 0) signals["All||HighestQuality"] = highestQuality;
+
+            int maximumArea = 0;
+            int largestValue = 0;
+            bool uniqueValue = false;
+            foreach (var slot in placed)
+            {
+                if (slot.Piece.Cells > maximumArea)
+                {
+                    maximumArea = slot.Piece.Cells;
+                    largestValue = slot.Piece.Value;
+                    uniqueValue = true;
+                }
+                else if (slot.Piece.Cells == maximumArea && slot.Piece.Value != largestValue) uniqueValue = false;
+            }
+            // A tie with different prices cannot determine which item the clue will show.
+            if (uniqueValue) signals["Largest||Value"] = largestValue;
             double weight = ReferenceValueWeight(values[0], input.ReferenceLow, input.ReferenceHigh,
                 input.RoomValueCenter, input.RoomLogSpread);
             return new ValueScenario { Value = values[0], Weight = weight, Signals = signals };

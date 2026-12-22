@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("拍卖大亨决策助手")]
 [assembly: AssemblyProduct("拍卖大亨决策助手")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 internal static class PortableLauncher
 {
